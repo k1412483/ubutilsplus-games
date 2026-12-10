@@ -26,9 +26,10 @@ async function prepare(tail, gamePath, id) {
 }
 
 test('Get Yoked relative StreamingAssets config becomes a safe absolute URL', async () => {
-  const html = await prepare(`<script src="https://static.cloudflareinsights.com/beacon.min.js"></script><script>const config={streamingAssetsUrl: 'StreamingAssets'};</script>`, 'Get-Yoked.html', '13');
+  const html = await prepare(`<script src="https://static.cloudflareinsights.com/beacon.min.js"></script><script>const config={streamingAssetsUrl: 'StreamingAssets'};</script>`, 'Get-Yoked.html', '12');
   assert.ok(html.includes(`<base href="${repoBase}">`));
   assert.ok(!html.includes('cloudflareinsights'));
+  assert.ok(!html.includes('SMC-NET-DIAG-1'));
   const match = html.match(/streamingAssetsUrl:\s*("[^"]+")/);
   assert.ok(match);
   const absolute = JSON.parse(match[1]);
@@ -38,7 +39,7 @@ test('Get Yoked relative StreamingAssets config becomes a safe absolute URL', as
 
 test('absolute values stay unchanged and relative values are safely escaped', async () => {
   const source = `<script>const a={streamingAssetsUrl: 'https://example.com/assets'}; const b={streamingAssetsUrl:"assets/\\x3c\\\""}; const c={'streamingAssetsUrl':'./assets?version=1#part'};</script>`;
-  const html = await prepare(source, 'Get-Yoked.html', '13');
+  const html = await prepare(source, 'Get-Yoked.html', '12');
   assert.ok(html.includes("streamingAssetsUrl: 'https://example.com/assets'"));
   const literal = html.match(/streamingAssetsUrl:("[^"\\]*(?:\\.[^"\\]*)*")/)[1];
   const absolute = JSON.parse(literal);
@@ -48,15 +49,19 @@ test('absolute values stay unchanged and relative values are safely escaped', as
 });
 
 test('Super Mario Construct retains its virtual base and uses it for relative assets', async () => {
-  const html = await prepare(`<script>const config={streamingAssetsUrl: 'StreamingAssets'};</script>`, 'Super-Mario-Construct.html', '15');
+  const html = await prepare(`<script>const config={streamingAssetsUrl: 'StreamingAssets'};</script>`, 'Super-Mario-Construct.html', '14');
   assert.ok(html.includes('<base href="file:///__pm_smc__/">'));
   assert.ok(html.includes('streamingAssetsUrl: "file:///__pm_smc__/StreamingAssets/"'));
   assert.ok(html.includes('function SMCWorker(url, options)'));
+  assert.ok(html.includes('SMC-NET-DIAG-1'));
+  for (const match of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+    assert.doesNotThrow(() => new vm.Script(match[1]));
+  }
 });
 
 test('the checked-in Get Yoked export is normalized without decoding its body', async () => {
   const source = new Blob([fs.readFileSync(path.join(__dirname, '..', 'Get-Yoked.html'))]);
-  const prepared = await context.prepareLargeGameBlob(source, repoBase, '13', { path: 'Get-Yoked.html' });
+  const prepared = await context.prepareLargeGameBlob(source, repoBase, '12', { path: 'Get-Yoked.html' });
   const tail = await prepared.slice(-128 * 1024).text();
   assert.ok(tail.includes(`streamingAssetsUrl:"${repoBase}StreamingAssets/"`));
   assert.ok(tail.includes('</html>'));
@@ -91,7 +96,7 @@ test('Get Yoked guards the real embedded FMOD worklet capability checks', async 
   assert.ok(original.includes('if(contextForCheck.audioWorklet.addModule)'));
   assert.ok(original.includes('if(!Module.mContext.audioWorklet.addModule)'));
 
-  const prepared = await context.prepareLargeGameBlob(new Blob([sourceBytes]), repoBase, '13', { path: 'Get-Yoked.html' });
+  const prepared = await context.prepareLargeGameBlob(new Blob([sourceBytes]), repoBase, '12', { path: 'Get-Yoked.html' });
   const tail = await prepared.slice(-128 * 1024).text();
   const setup = tail.match(/const frameworkText=[\s\S]*?const frameworkBlob=new Blob\(\[frameworkText\],\{type:'text\/javascript;charset=utf-8'\}\);/);
   assert.ok(setup, 'framework guard is inserted before the Unity framework Blob');

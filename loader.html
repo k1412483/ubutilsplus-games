@@ -19,9 +19,8 @@
 (() => {
   'use strict';
 
-  // IDs 1–11 stay fixed. IDs 12–15 order: Retro Bowl 2-in-1, Get Yoked,
-  // Rolling Sky, Super Mario Construct. Game-specific preparation below
-  // matches by path, so reordering IDs does not affect it.
+  // Keep the established IDs 1–15 in this exact order: game-specific preparation
+  // below and existing ?N links depend on these mappings.
   const KNOWN_GAMES = Object.freeze([
     { id: '1', path: '1on1soccer.html', name: '1-on-1 Soccer' },
     { id: '2', path: 'paperio2.html', name: 'Paper.io 2' },
@@ -34,15 +33,15 @@
     { id: '9', path: 'Sandboxels.html', name: 'Sandboxels', ref: '16b392e12a38a249ad2d2971aca52ef0a2bab3b3' },
     { id: '10', path: 'Google-Block-Breaker.html', name: 'Google Block Breaker' },
     { id: '11', path: 'PolyTrack.html', name: 'PolyTrack' },
-    { id: '12', path: 'retro-bowl-collection.html', name: 'Retro Bowl 2-in-1' },
-    { id: '13', path: 'Get-Yoked.html', name: 'Get Yoked' },
-    { id: '14', path: 'Rolling-Sky.html', name: 'Rolling Sky' },
-    { id: '15', path: 'Super-Mario-Construct.html', name: 'Super Mario Construct' }
+    { id: '12', path: 'Get-Yoked.html', name: 'Get Yoked' },
+    { id: '13', path: 'Rolling-Sky.html', name: 'Rolling Sky' },
+    { id: '14', path: 'Super-Mario-Construct.html', name: 'Super Mario Construct' },
+    { id: '15', path: 'retro-bowl-collection.html', name: 'Retro Bowl Collection' }
   ]);
   const REPOSITORY_TREE_API = 'https://api.github.com/repos/k1412483/ubutilsplus-games/git/trees/main?recursive=1';
   const REPOSITORY_RAW_BASE = 'https://raw.githubusercontent.com/k1412483/ubutilsplus-games';
   const REPOSITORY_DEFAULT_REF = 'main';
-  const REMOTE_LAUNCHER_PATH = 'loader.html';
+  const NON_GAME_HTML_PATHS = new Set(['loader.html', 'standalone-github-loader.html']);
 
   function makeKnownGameCatalog() {
     const catalog = Object.create(null);
@@ -134,7 +133,7 @@
 
       const supportedPaths = new Set(repositoryTree.tree
         .filter(entry => entry && entry.type === 'blob' && typeof entry.path === 'string'
-          && entry.path.toLowerCase() !== REMOTE_LAUNCHER_PATH
+          && !NON_GAME_HTML_PATHS.has(entry.path.toLowerCase())
           && /\.(?:html|zip)$/i.test(entry.path))
         .map(entry => entry.path));
       const htmlPaths = new Set(Array.from(supportedPaths).filter(path => /\.html$/i.test(path)));
@@ -1143,6 +1142,60 @@
     );
   }
 
+  function normalizeStreamingAssetsURLs(html, baseURL) {
+    // Unity may resolve this setting against document.URL instead of baseURI.
+    // Blob documents have an opaque URL, so turn relative JS string literals
+    // into absolute URLs before the game starts. Never evaluate game code.
+    return html.replace(/((?:\bstreamingAssetsUrl|['"]streamingAssetsUrl['"])\s*:\s*)(['"])((?:\\[\s\S]|(?!\2)[^\\\r\n])*)\2/g,
+      (match, property, quote, literal) => {
+        try {
+          let value = '';
+          for (let i = 0; i < literal.length; i++) {
+            if (literal[i] !== '\\') { value += literal[i]; continue; }
+            const escape = literal[++i];
+            const simple = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '0': '\0' };
+            if (escape === '\n') continue;
+            if (escape === '\r') { if (literal[i + 1] === '\n') i++; continue; }
+            if (escape === 'x' || escape === 'u') {
+              const rest = literal.slice(i + 1);
+              const hex = escape === 'x' ? /^[\da-f]{2}/i.exec(rest)
+                : /^(?:[\da-f]{4}|\{[\da-f]{1,6}\})/i.exec(rest);
+              if (!hex) return match;
+              value += String.fromCodePoint(parseInt(hex[0].replace(/[{}]/g, ''), 16));
+              i += hex[0].length;
+            } else if (Object.prototype.hasOwnProperty.call(simple, escape)) {
+              if (escape === '0' && /[0-9]/.test(literal[i + 1] || '')) return match;
+              value += simple[escape];
+            } else if (/[1-9]/.test(escape)) {
+              return match; // Do not reinterpret legacy numeric escapes.
+            } else {
+              value += escape;
+            }
+          }
+          try { new URL(value); return match; } catch (_) { /* relative URL */ }
+          const absolute = new URL(value, baseURL);
+          if (!absolute.pathname.endsWith('/')) absolute.pathname += '/';
+          const safeLiteral = JSON.stringify(absolute.href)
+            .replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+          return property + safeLiteral;
+        } catch (_) {
+          return match;
+        }
+      });
+  }
+
+  function guardGetYokedAudioWorklet(html) {
+    // The embedded FMOD framework checks AudioWorkletNode but then assumes
+    // AudioContext.audioWorklet exists. In some sandboxed contexts it doesn't.
+    // Patch only the small unpacked framework, not the encoded game payload.
+    const blobPrefix = "const frameworkBlob=new Blob([files['Build/Web.framework.js']]";
+    const guardedBlobPrefix = `const frameworkText=new TextDecoder().decode(files['Build/Web.framework.js'])
+        .replace('if(contextForCheck.audioWorklet.addModule)', 'if(contextForCheck.audioWorklet&&contextForCheck.audioWorklet.addModule)')
+        .replace('if(!Module.mContext.audioWorklet.addModule)', 'if(!Module.mContext.audioWorklet||!Module.mContext.audioWorklet.addModule)');
+      const frameworkBlob=new Blob([frameworkText]`;
+    return html.replace(blobPrefix, guardedBlobPrefix);
+  }
+
   function prepareGameEleven(html) {
     return stripCloudflareScripts(html);
   }
@@ -1224,58 +1277,192 @@
 </scr` + `ipt>`;
   }
 
-  function normalizeStreamingAssetsURLs(html, baseURL) {
-    // Unity may resolve this setting against document.URL instead of baseURI.
-    // Blob documents have an opaque URL, so turn relative JS string literals
-    // into absolute URLs before the game starts. Never evaluate game code.
-    return html.replace(/((?:\bstreamingAssetsUrl|['"]streamingAssetsUrl['"])\s*:\s*)(['"])((?:\\[\s\S]|(?!\2)[^\\\r\n])*)\2/g,
-      (match, property, quote, literal) => {
-        try {
-          let value = '';
-          for (let i = 0; i < literal.length; i++) {
-            if (literal[i] !== '\\') { value += literal[i]; continue; }
-            const escape = literal[++i];
-            const simple = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '0': '\0' };
-            if (escape === '\n') continue;
-            if (escape === '\r') { if (literal[i + 1] === '\n') i++; continue; }
-            if (escape === 'x' || escape === 'u') {
-              const rest = literal.slice(i + 1);
-              const hex = escape === 'x' ? /^[\da-f]{2}/i.exec(rest)
-                : /^(?:[\da-f]{4}|\{[\da-f]{1,6}\})/i.exec(rest);
-              if (!hex) return match;
-              value += String.fromCodePoint(parseInt(hex[0].replace(/[{}]/g, ''), 16));
-              i += hex[0].length;
-            } else if (Object.prototype.hasOwnProperty.call(simple, escape)) {
-              if (escape === '0' && /[0-9]/.test(literal[i + 1] || '')) return match;
-              value += simple[escape];
-            } else if (/[1-9]/.test(escape)) {
-              return match; // Do not reinterpret legacy numeric escapes.
-            } else {
-              value += escape;
-            }
-          }
-          try { new URL(value); return match; } catch (_) { /* relative URL */ }
-          const absolute = new URL(value, baseURL);
-          if (!absolute.pathname.endsWith('/')) absolute.pathname += '/';
-          const safeLiteral = JSON.stringify(absolute.href)
-            .replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
-          return property + safeLiteral;
-        } catch (_) {
-          return match;
-        }
-      });
+  function superMarioConstructDiagnosticsShim() {
+    const closeScript = '</scr' + 'ipt>';
+    return `<script>
+(function() {
+  if (window.__PM_SMC_DIAGNOSTICS__) return;
+  const version = 'SMC-NET-DIAG-1';
+  const maxEntries = 80;
+  const entries = [];
+  const root = document.createElement('div');
+  root.id = 'pm-smc-diagnostics';
+  root.style.cssText = 'position:fixed!important;right:8px!important;top:8px!important;z-index:2147483647!important;font:12px/1.4 system-ui,sans-serif!important;color:#f8fafc!important;pointer-events:auto!important;';
+
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.textContent = 'SMC diagnostics ' + version;
+  toggle.style.cssText = 'display:block!important;max-width:94vw!important;padding:7px 10px!important;border:1px solid #64748b!important;border-radius:7px!important;background:#111827!important;color:#f8fafc!important;font:12px/1.3 system-ui,sans-serif!important;box-shadow:0 2px 12px #0009!important;cursor:pointer!important;';
+
+  const panel = document.createElement('section');
+  panel.style.cssText = 'display:none;position:absolute!important;right:0!important;top:calc(100% + 6px)!important;width:min(92vw,700px)!important;max-height:52vh!important;overflow:hidden!important;padding:10px!important;border:1px solid #64748b!important;border-radius:9px!important;background:#0b1220!important;color:#f8fafc!important;box-shadow:0 8px 28px #000c!important;';
+  panel.style.display = 'none';
+  const header = document.createElement('div');
+  header.textContent = 'On-screen SMC request diagnostics — open this panel at school and screenshot or copy the failures.';
+  header.style.cssText = 'padding:2px 2px 8px!important;color:#bfdbfe!important;font:12px/1.4 system-ui,sans-serif!important;';
+  const output = document.createElement('pre');
+  output.style.cssText = 'max-height:40vh!important;margin:0!important;padding:8px!important;overflow:auto!important;white-space:pre-wrap!important;overflow-wrap:anywhere!important;border-radius:5px!important;background:#020617!important;color:#e2e8f0!important;font:11px/1.4 ui-monospace,monospace!important;';
+  const clear = document.createElement('button');
+  clear.type = 'button';
+  clear.textContent = 'Clear log';
+  clear.style.cssText = 'margin-top:8px!important;padding:5px 8px!important;border:1px solid #64748b!important;border-radius:5px!important;background:#1e293b!important;color:#f8fafc!important;font:11px system-ui,sans-serif!important;cursor:pointer!important;';
+  panel.appendChild(header);
+  panel.appendChild(output);
+  panel.appendChild(clear);
+  root.appendChild(toggle);
+  root.appendChild(panel);
+
+  function render() {
+    toggle.textContent = 'SMC diagnostics ' + version + ' · ' + entries.length;
+    output.textContent = entries.length ? entries.join('\\n\\n') : 'No failed requests or runtime errors captured yet.';
+    output.scrollTop = output.scrollHeight;
   }
 
-  function guardGetYokedAudioWorklet(html) {
-    // The embedded FMOD framework checks AudioWorkletNode but then assumes
-    // AudioContext.audioWorklet exists. In some sandboxed contexts it doesn't.
-    // Patch only the small unpacked framework, not the encoded game payload.
-    const blobPrefix = "const frameworkBlob=new Blob([files['Build/Web.framework.js']]";
-    const guardedBlobPrefix = `const frameworkText=new TextDecoder().decode(files['Build/Web.framework.js'])
-        .replace('if(contextForCheck.audioWorklet.addModule)', 'if(contextForCheck.audioWorklet&&contextForCheck.audioWorklet.addModule)')
-        .replace('if(!Module.mContext.audioWorklet.addModule)', 'if(!Module.mContext.audioWorklet||!Module.mContext.audioWorklet.addModule)');
-      const frameworkBlob=new Blob([frameworkText]`;
-    return html.replace(blobPrefix, guardedBlobPrefix);
+  function displayURL(value) {
+    const raw = value && typeof value === 'object' && typeof value.url === 'string'
+      ? value.url
+      : String(value == null ? '' : value);
+    try { return new URL(raw, document.baseURI).href; }
+    catch (error) { return raw + ' [URL resolution failed: ' + (error && error.message ? error.message : error) + ']'; }
+  }
+
+  function describe(value) {
+    if (value instanceof Error) return value.name + ': ' + value.message;
+    if (typeof value === 'string') return value;
+    try { return JSON.stringify(value); } catch (_) { return String(value); }
+  }
+
+  function record(kind, status, url, detail) {
+    const time = new Date().toLocaleTimeString();
+    const item = '[' + time + '] ' + kind + ' ' + status + (url ? '\\n  ' + String(url) : '') + (detail ? '\\n  ' + String(detail) : '');
+    entries.push(item.slice(0, 2400));
+    if (entries.length > maxEntries) entries.splice(0, entries.length - maxEntries);
+    render();
+  }
+
+  toggle.addEventListener('click', function() {
+    const open = panel.style.display === 'none';
+    panel.style.display = open ? 'block' : 'none';
+    toggle.setAttribute('aria-expanded', String(open));
+  });
+  clear.addEventListener('click', function() { entries.length = 0; render(); });
+  window.__PM_SMC_DIAGNOSTICS__ = { version: version, record: record, entries: entries };
+  record('INFO', 'START', displayURL(location.href), 'document.URL=' + String(document.URL) + '; document.baseURI=' + String(document.baseURI));
+
+  if (typeof window.fetch === 'function') {
+    const nativeFetch = window.fetch;
+    window.fetch = function(input, init) {
+      const url = displayURL(input);
+      let pending;
+      try { pending = nativeFetch.apply(this, arguments); }
+      catch (error) { record('FETCH', 'THREW', url, describe(error)); throw error; }
+      return Promise.resolve(pending).then(function(response) {
+        if (response && response.ok === false && response.type !== 'opaque') {
+          record('FETCH', 'HTTP ' + response.status, response.url || url, response.statusText || '');
+        }
+        return response;
+      }, function(error) {
+        record('FETCH', 'NETWORK ERROR', url, describe(error));
+        throw error;
+      });
+    };
+  }
+
+  if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
+    const prototype = window.XMLHttpRequest.prototype;
+    const nativeOpen = prototype.open;
+    const nativeSend = prototype.send;
+    const states = new WeakMap();
+    const watched = new WeakSet();
+    prototype.open = function(method, url) {
+      const state = { method: String(method || 'GET'), url: displayURL(url) };
+      states.set(this, state);
+      try { return nativeOpen.apply(this, arguments); }
+      catch (error) { record('XHR ' + state.method, 'OPEN ERROR', state.url, describe(error)); throw error; }
+    };
+    prototype.send = function() {
+      const xhr = this;
+      if (!watched.has(xhr) && typeof xhr.addEventListener === 'function') {
+        watched.add(xhr);
+        xhr.addEventListener('loadend', function() {
+          const state = states.get(xhr) || { method: 'XHR', url: '' };
+          const status = Number(xhr.status) || 0;
+          if (status === 0 || status >= 400) {
+            record('XHR ' + state.method, status ? 'HTTP ' + status : 'NETWORK ERROR', xhr.responseURL || state.url, xhr.statusText || '');
+          }
+        });
+      }
+      try { return nativeSend.apply(this, arguments); }
+      catch (error) {
+        const state = states.get(xhr) || { method: 'XHR', url: '' };
+        record('XHR ' + state.method, 'SEND ERROR', state.url, describe(error));
+        throw error;
+      }
+    };
+  }
+
+  if (typeof window.Worker === 'function') {
+    const NativeWorker = window.Worker;
+    function DiagnosticWorker(url, options) {
+      const requestedURL = displayURL(url);
+      const worker = new NativeWorker(url, options);
+      try {
+        worker.addEventListener('error', function(event) {
+          record('WORKER', 'ERROR', requestedURL, (event && event.message) || 'Worker error event.');
+        });
+        worker.addEventListener('messageerror', function() {
+          record('WORKER', 'MESSAGE ERROR', requestedURL, 'Worker message could not be deserialized.');
+        });
+      } catch (_) {}
+      return worker;
+    }
+    DiagnosticWorker.prototype = NativeWorker.prototype;
+    try { Object.setPrototypeOf(DiagnosticWorker, NativeWorker); } catch (_) {}
+    window.Worker = DiagnosticWorker;
+  }
+
+  window.addEventListener('error', function(event) {
+    const target = event && event.target;
+    if (target && target !== window) {
+      const url = target.currentSrc || target.src || target.href || target.data || '';
+      if (url) record('RESOURCE', 'LOAD ERROR', displayURL(url), String(target.tagName || 'element'));
+      return;
+    }
+    if (event && event.message) {
+      record('JAVASCRIPT', 'ERROR', event.filename || '', event.message + (event.lineno ? ':' + event.lineno : ''));
+    }
+  }, true);
+  window.addEventListener('unhandledrejection', function(event) {
+    record('JAVASCRIPT', 'UNHANDLED REJECTION', '', describe(event && event.reason));
+  });
+  window.addEventListener('securitypolicyviolation', function(event) {
+    record('CSP', event.disposition || 'VIOLATION', displayURL(event.blockedURI || ''), event.effectiveDirective || event.violatedDirective || '');
+  });
+
+  if (window.console && typeof window.console.error === 'function') {
+    const nativeConsoleError = window.console.error;
+    window.console.error = function() {
+      try {
+        const text = Array.from(arguments).map(describe).join(' ');
+        if (/AJAX request|ERR_FILE_NOT_FOUND|Failed to load resource|Failed to fetch|Invalid URL|CORS|blocked|404|language|palette|tilemap/i.test(text)
+          && !/Error reading 'SMC_[^']+' from storage/i.test(text)) {
+          record('CONSOLE', 'ERROR', '', text);
+        }
+      } catch (_) {}
+      return nativeConsoleError.apply(this, arguments);
+    };
+  }
+
+  function mount() {
+    const parent = document.body || document.documentElement;
+    if (parent && !root.isConnected) parent.appendChild(root);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, { once: true });
+  else mount();
+  render();
+})();
+</scr` + `ipt>`;
   }
 
   async function prepareLargeGameBlob(sourceBlob, baseURL, gameId, game) {
@@ -1308,7 +1495,8 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
 .sc-root{width:100%!important;height:100%!important;min-width:0!important;min-height:0!important}
 .sc-layers,.sc-canvas{width:100%!important;height:100%!important}
 </style>` : '';
-    const injections = [baseTag, storageShim, constructShim].join('');
+    const diagnosticsShim = isSMC ? superMarioConstructDiagnosticsShim() : '';
+    const injections = [baseTag, storageShim, constructShim, diagnosticsShim].join('');
 
     const tailSize = Math.min(sourceBlob.size, 128 * 1024);
     let tailStart = sourceBlob.size - tailSize;
@@ -1565,5 +1753,5 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
   initializeLoader();
 })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a5fadb4ff9596873',t:'MTc5NTU0ODkyNQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a5fadb4ff9596873',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a67fc8b6dc2616c6',t:'MTc5Njk0Mjc2OQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a67fc8b6dc2616c6',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
