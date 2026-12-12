@@ -29,6 +29,7 @@ test('Get Yoked relative StreamingAssets config becomes a safe absolute URL', as
   const html = await prepare(`<script src="https://static.cloudflareinsights.com/beacon.min.js"></script><script>const config={streamingAssetsUrl: 'StreamingAssets'};</script>`, 'Get-Yoked.html', '13');
   assert.ok(html.includes(`<base href="${repoBase}">`));
   assert.ok(!html.includes('cloudflareinsights'));
+  assert.ok(!html.includes('SMC-NET-DIAG-1'));
   const match = html.match(/streamingAssetsUrl:\s*("[^"]+")/);
   assert.ok(match);
   const absolute = JSON.parse(match[1]);
@@ -52,6 +53,10 @@ test('Super Mario Construct retains its virtual base and uses it for relative as
   assert.ok(html.includes('<base href="file:///__pm_smc__/">'));
   assert.ok(html.includes('streamingAssetsUrl: "file:///__pm_smc__/StreamingAssets/"'));
   assert.ok(html.includes('function SMCWorker(url, options)'));
+  assert.ok(html.includes('SMC-NET-DIAG-1'));
+  for (const match of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+    assert.doesNotThrow(() => new vm.Script(match[1]));
+  }
 });
 
 test('the checked-in Get Yoked export is normalized without decoding its body', async () => {
