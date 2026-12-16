@@ -10,11 +10,27 @@
   #game { position: fixed; inset: 0; display: block; width: 100vw; height: 100vh; height: 100dvh; margin: 0; padding: 0; border: 0; background: #000; }
   #notice { position: fixed; z-index: 2; inset: 0; display: grid; place-items: center; margin: 0; padding: 24px; overflow: auto; background: #080a0f; color: #e8edf5; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-align: center; white-space: pre-wrap; }
   #notice[hidden] { display: none !important; }
+  #local-test { position: fixed; z-index: 3; inset: 0; display: grid; place-items: center; padding: 24px; overflow: auto; background: #080a0f; color: #e8edf5; font: 14px/1.5 system-ui,sans-serif; }
+  #local-test[hidden] { display: none !important; }
+  #local-test form { width: min(100%, 520px); display: grid; gap: 14px; }
+  #local-test input, #local-test button { font: inherit; }
+  #local-test button { padding: 9px 16px; cursor: pointer; }
+  #local-test-error { color: #ffb4b4; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
 <iframe id="game" title="Game" sandbox="allow-scripts allow-forms allow-modals allow-popups" allow="fullscreen" allowfullscreen referrerpolicy="no-referrer"></iframe>
 <pre id="notice" hidden></pre>
+<section id="local-test" hidden>
+  <form id="local-test-form">
+    <h1>Test a local HTML game</h1>
+    <p>Choose a standalone HTML file. It stays on your device and is fetched locally through a temporary Blob URL. Relative assets use the repository base; local companion files are not uploaded.</p>
+    <label for="local-test-file">Game HTML file</label>
+    <input id="local-test-file" type="file" accept=".html,.htm,text/html" required>
+    <button id="local-test-submit" type="submit">Load game</button>
+    <p id="local-test-error" role="alert" hidden></p>
+  </form>
+</section>
 <script>
 (() => {
   'use strict';
@@ -1620,7 +1636,11 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     notice.hidden = true;
     if (activeZipSession && activeZipSession.timer) clearTimeout(activeZipSession.timer);
     activeZipSession = null;
-    const bufferMode = getBufferMode();
+    // A selected local file has a known size and commonly exceeds the small
+    // limit. Default to auto unless the caller explicitly requested a mode.
+    const explicitBufferMode = params.has('size') || params.get('large') === '1'
+      || /:(?:large=1|size=(?:small|large|auto))$/.test(String(window.name || '').trim());
+    const bufferMode = game.local && !explicitBufferMode ? 'auto' : getBufferMode();
     const policy = gamePolicyFor(game);
     activeController = new AbortController();
     loadTimer = setTimeout(() => activeController && activeController.abort(), 5 * 60 * 1000);
@@ -1634,12 +1654,14 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
         signal: activeController.signal
       });
       if (!response.ok) throw new Error(`Source returned HTTP ${response.status}.`);
-      const finalURL = response.url ? new URL(response.url) : new URL(game.url);
-      const sourceBaseURL = new URL('.', finalURL.href).href;
+      // Local Blob URLs have no meaningful directory. Simulate the repository
+      // location while keeping the actual file fetch local to this browser.
+      const finalURL = game.local ? null : (response.url ? new URL(response.url) : new URL(game.url));
+      const sourceBaseURL = game.local ? `${REPOSITORY_RAW_BASE}/refs/heads/${REPOSITORY_DEFAULT_REF}/` : new URL('.', finalURL.href).href;
       const gameType = game.type || (/\.zip$/i.test(String(game.path || game.url)) ? 'zip' : 'html');
       if (gameType === 'zip') {
         await loadZipGame(gameId, game, response, bufferMode);
-        return;
+        return true;
       }
 
       const textPreparation = ['1', '3', '7', '8', '11'].includes(gameId);
@@ -1654,7 +1676,7 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
           activeBlobURL = URL.createObjectURL(preparedBlob);
           gameFrame.src = activeBlobURL;
           document.title = `${game.name} — Game`;
-          return;
+          return true;
         }
         sourceHTML = await sourceBlob.text();
       }
@@ -1671,11 +1693,13 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
       const html = addMemoryStorageShim(cookieHTML, gameId);
       gameFrame.srcdoc = html;
       document.title = `${game.name} — Game`;
+      return true;
     } catch (error) {
       const message = error && error.name === 'AbortError'
         ? 'Loading timed out or was cancelled.'
         : (error && error.message ? error.message : String(error));
       fail(`Game ${gameId} could not be loaded.\n${message}`);
+      return false;
     } finally {
       if (loadTimer) clearTimeout(loadTimer);
       loadTimer = null;
@@ -1723,8 +1747,56 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     }
   });
 
+  function initializeLocalTest() {
+    const panel = document.getElementById('local-test');
+    const form = document.getElementById('local-test-form');
+    const fileInput = document.getElementById('local-test-file');
+    const submit = document.getElementById('local-test-submit');
+    const error = document.getElementById('local-test-error');
+    panel.hidden = false;
+    document.title = 'Test a local game — Game Loader';
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const file = fileInput.files && fileInput.files[0];
+      if (!file || !/\.html?$/i.test(file.name)) {
+        error.hidden = false;
+        error.textContent = 'Choose an .html or .htm game file.';
+        return;
+      }
+      error.hidden = true;
+      submit.disabled = true;
+      panel.hidden = true;
+      fail(`Loading ${file.name}…`);
+      let localURL;
+      try {
+        localURL = URL.createObjectURL(file);
+        const known = KNOWN_GAMES.find(game => game.path.toLowerCase() === file.name.toLowerCase());
+        const game = { name: gameNameFromPath(file.name), path: file.name, type: 'html', url: localURL, local: true };
+        const loaded = await loadGame(known ? known.id : '0', game);
+        if (!loaded) {
+          error.textContent = notice.textContent;
+          error.hidden = false;
+          notice.hidden = true;
+          panel.hidden = false;
+        }
+      } catch (exception) {
+        error.textContent = exception && exception.message ? exception.message : String(exception);
+        error.hidden = false;
+        notice.hidden = true;
+        panel.hidden = false;
+      } finally {
+        if (localURL) URL.revokeObjectURL(localURL);
+        submit.disabled = false;
+      }
+    });
+  }
+
   async function initializeLoader() {
     const gameId = getGameId();
+    if (gameId === '0') {
+      initializeLocalTest();
+      return;
+    }
     if (!gameId) {
       fail('Checking the repository game catalog…');
       const refreshed = await refreshGameCatalog();
