@@ -9,25 +9,21 @@ const vm = require('node:vm');
 const html = fs.readFileSync(path.join(__dirname, '..', 'loader.html'), 'utf8');
 const script = html.match(/<script>\s*([\s\S]*?)\s*<\/script>/i)[1];
 
-function harness(search = '') {
-  const elements = {
-    game: { style: {} }, notice: {},
-    'display-controls': { hidden: true },
-    'display-scale': {}, 'display-fullscreen': {}, 'display-message': {}
-  };
-  const document = { getElementById: id => elements[id], documentElement: {} };
-  const context = { Blob, TextEncoder, URL, URLSearchParams, document,
-    window: { name: '', location: { search }, addEventListener() {} } };
+function harness(width, height, dpr = 1) {
+  const elements = { game: { style: {} }, notice: {} };
+  const handlers = {};
+  const window = { name: '', location: { search: '' }, innerWidth: width, innerHeight: height, devicePixelRatio: dpr,
+    addEventListener(type, fn) { handlers[type] = fn; } };
+  const context = { Blob, TextEncoder, URL, URLSearchParams, window, document: { getElementById: id => elements[id] } };
   vm.runInNewContext(script.replace('  initializeLoader();', '  globalThis.configureGameDisplay = configureGameDisplay;'), context);
-  return { context, elements, document };
+  return { context, elements, window, handlers };
 }
 
-test('Sandboxels and Mausland default to a larger layout viewport without cropping', () => {
+test('display menu is removed and small viewports fit the oversized games', () => {
+  assert.doesNotMatch(html, /id="display-controls"/);
   for (const path of ['Sandboxels.html', 'mausland-sharks.html']) {
-    const { context, elements } = harness();
+    const { context, elements } = harness(640, 360);
     context.configureGameDisplay({ path });
-    assert.equal(elements['display-controls'].hidden, false);
-    assert.equal(elements['display-scale'].value, '0.8');
     assert.equal(elements.game.style.width, '125vw');
     assert.equal(elements.game.style.height, '125vh');
     assert.equal(elements.game.style.transform, 'scale(0.8)');
@@ -35,31 +31,43 @@ test('Sandboxels and Mausland default to a larger layout viewport without croppi
   }
 });
 
-test('other games keep native zoom and the user can adjust without reloading', () => {
-  const { context, elements } = harness();
-  elements.game.src = 'blob:game';
-  context.configureGameDisplay({ path: 'example.html' });
-  assert.equal(elements['display-scale'].value, '1');
-  assert.equal(elements.game.style.width, '100vw');
-  elements['display-scale'].value = '0.5';
-  elements['display-scale'].onchange();
-  assert.equal(elements.game.style.width, '200vw');
-  assert.equal(elements.game.style.height, '200vh');
-  assert.equal(elements.game.style.transform, 'scale(0.5)');
-  assert.equal(elements.game.src, 'blob:game');
+test('native resolution and unrelated games stay at normal scale', () => {
+  for (const [width, height, dpr, path] of [
+    [1920, 1080, 1, 'Sandboxels.html'],
+    [640, 360, 2, 'Sandboxels.html'],
+    [640, 360, 1, 'other.html']
+  ]) {
+    const { context, elements } = harness(width, height, dpr);
+    context.configureGameDisplay({ path });
+    assert.equal(elements.game.style.width, '100vw');
+    assert.equal(elements.game.style.height, '100vh');
+    assert.equal(elements.game.style.transform, '');
+  }
 });
 
-test('explicit zoom is honored and fullscreen support is handled', async () => {
-  const { context, elements, document } = harness('?9&zoom=0.7');
+test('resize and browser zoom recheck without changing the game URL', () => {
+  const { context, elements, window, handlers } = harness(640, 360);
+  elements.game.src = 'blob:game';
   context.configureGameDisplay({ path: 'Sandboxels.html' });
-  assert.equal(elements['display-scale'].value, '0.7');
-  await elements['display-fullscreen'].onclick();
-  assert.match(elements['display-message'].textContent, /unavailable/i);
-  document.documentElement.requestFullscreen = async () => { document.fullscreenElement = document.documentElement; };
-  document.exitFullscreen = async () => { document.fullscreenElement = null; };
-  await elements['display-fullscreen'].onclick();
-  assert.equal(document.fullscreenElement, document.documentElement);
-  assert.equal(elements['display-message'].textContent, '');
-  await elements['display-fullscreen'].onclick();
-  assert.equal(document.fullscreenElement, null);
+  window.devicePixelRatio = 2;
+  handlers.resize();
+  assert.equal(elements.game.style.width, '100vw');
+  assert.equal(elements.game.style.transform, '');
+  window.devicePixelRatio = 1;
+  handlers.resize();
+  assert.equal(elements.game.style.width, '125vw');
+  assert.equal(elements.game.src, 'blob:game');
+  assert.equal(window.devicePixelRatio, 1);
+});
+
+test('missing viewport information and local test filenames are handled safely', () => {
+  const { context, elements, window, handlers } = harness(0, 0, 0);
+  context.configureGameDisplay({ path: 'Sandboxels.html' });
+  assert.equal(elements.game.style.transform, '');
+  window.innerWidth = 640;
+  window.innerHeight = 360;
+  handlers.resize();
+  assert.equal(elements.game.style.transform, 'scale(0.8)');
+  context.configureGameDisplay({ path: 'new-game.html' });
+  assert.equal(elements.game.style.transform, '');
 });

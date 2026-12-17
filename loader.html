@@ -10,12 +10,6 @@
   #game { position: fixed; inset: 0; display: block; width: 100vw; height: 100vh; height: 100dvh; margin: 0; padding: 0; border: 0; background: #000; }
   #notice { position: fixed; z-index: 2; inset: 0; display: grid; place-items: center; margin: 0; padding: 24px; overflow: auto; background: #080a0f; color: #e8edf5; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-align: center; white-space: pre-wrap; }
   #notice[hidden] { display: none !important; }
-  #display-controls { position: fixed; z-index: 4; top: 6px; right: 6px; font: 13px/1.4 system-ui,sans-serif; color: white; }
-  #display-controls[hidden] { display: none !important; }
-  #display-controls details { background: #101820ed; border: 1px solid #8997a5; border-radius: 6px; padding: 6px 8px; }
-  #display-controls summary { cursor: pointer; }
-  #display-controls label { display: block; margin-top: 8px; }
-  #display-controls select, #display-controls button { font: inherit; margin: 4px 0; }
   #local-test { position: fixed; z-index: 3; inset: 0; display: grid; place-items: center; padding: 24px; overflow: auto; background: #080a0f; color: #e8edf5; font: 14px/1.5 system-ui,sans-serif; }
   #local-test[hidden] { display: none !important; }
   #local-test form { width: min(100%, 520px); display: grid; gap: 14px; }
@@ -26,20 +20,6 @@
 </head>
 <body>
 <iframe id="game" title="Game" sandbox="allow-scripts allow-forms allow-modals allow-popups" allow="fullscreen" allowfullscreen referrerpolicy="no-referrer"></iframe>
-<div id="display-controls" hidden>
-  <details>
-    <summary>Display</summary>
-    <label for="display-scale">Game zoom</label>
-    <select id="display-scale">
-      <option value="0.5">50%</option><option value="0.6">60%</option>
-      <option value="0.7">70%</option><option value="0.8">80%</option>
-      <option value="0.9">90%</option><option value="1" selected>100%</option>
-      <option value="1.1">110%</option><option value="1.25">125%</option>
-    </select>
-    <button type="button" id="display-fullscreen">Fullscreen</button>
-    <div id="display-message" role="status"></div>
-  </details>
-</div>
 <pre id="notice" hidden></pre>
 <section id="local-test" hidden>
   <form id="local-test-form">
@@ -131,42 +111,42 @@
     return filename.replace(/\.(?:html|zip)$/i, '').replace(/[-_]+/g, ' ').trim() || filename;
   }
 
-  function configureGameDisplay(game) {
-    const controls = document.getElementById('display-controls');
-    const scaleControl = document.getElementById('display-scale');
-    const fullscreen = document.getElementById('display-fullscreen');
-    const message = document.getElementById('display-message');
-    if (!controls || !scaleControl || !fullscreen || !gameFrame.style) return;
+  let displayGame = null;
+  let appliedDisplayScale = null;
 
-    const filename = String(game && game.path || '').split('/').pop().toLowerCase();
-    // These games' interfaces are oversized in smaller embedded viewports.
-    // Give them a larger layout viewport, not a cropped/scaled canvas.
-    const defaultScale = filename === 'sandboxels.html' || filename === 'mausland-sharks.html' ? '0.8' : '1';
-    const allowed = ['0.5', '0.6', '0.7', '0.8', '0.9', '1', '1.1', '1.25'];
-    const requested = params.get('zoom');
-    scaleControl.value = allowed.includes(requested) ? requested : defaultScale;
-    function applyScale() {
-      const scale = Number(scaleControl.value);
-      if (!Number.isFinite(scale) || scale <= 0) return;
-      gameFrame.style.width = `${100 / scale}vw`;
-      gameFrame.style.height = `${100 / scale}vh`;
-      gameFrame.style.transformOrigin = 'top left';
-      gameFrame.style.transform = `scale(${scale})`;
+  function updateGameDisplay() {
+    if (!displayGame || !gameFrame.style) return;
+    const filename = String(displayGame.path || '').split('/').pop().toLowerCase();
+    const width = Number(window.innerWidth);
+    const height = Number(window.innerHeight);
+    const ratio = Number(window.devicePixelRatio);
+    const pixelRatio = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+    let scale = 1;
+    if ((filename === 'sandboxels.html' || filename === 'mausland-sharks.html')
+        && width > 0 && height > 0) {
+      // On small displays these two interfaces are oversized. Increase their
+      // layout viewport modestly, retaining aspect ratio and pointer mapping.
+      // Never fake devicePixelRatio or change a game's canvas resolution.
+      const resolution = Math.max(width * pixelRatio / 1280, height * pixelRatio / 720);
+      scale = Math.max(0.8, Math.min(1, resolution));
+      scale = Math.round(scale * 100) / 100;
     }
-    applyScale();
-    scaleControl.onchange = applyScale;
-    fullscreen.onclick = async () => {
-      try {
-        if (document.fullscreenElement) await document.exitFullscreen();
-        else if (document.documentElement.requestFullscreen) await document.documentElement.requestFullscreen();
-        else throw new Error('Fullscreen is not available in this browser.');
-        if (message) message.textContent = '';
-      } catch (_) {
-        if (message) message.textContent = 'Fullscreen is unavailable in this embedding.';
-      }
-    };
-    controls.hidden = false;
+    if (scale === appliedDisplayScale) return;
+    appliedDisplayScale = scale;
+    gameFrame.style.width = `${100 / scale}vw`;
+    gameFrame.style.height = `${100 / scale}vh`;
+    gameFrame.style.transformOrigin = 'top left';
+    gameFrame.style.transform = scale === 1 ? '' : `scale(${scale})`;
   }
+
+  function configureGameDisplay(game) {
+    displayGame = game;
+    appliedDisplayScale = null;
+    updateGameDisplay();
+  }
+
+  // Recheck when browser zoom, device orientation, or the host frame changes.
+  window.addEventListener('resize', updateGameDisplay);
 
   function gamePolicyFor(game) {
     const path = String(game && game.path || '').split('/').pop().toLowerCase();
