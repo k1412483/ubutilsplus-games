@@ -1616,6 +1616,44 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     document.title = `${game.name} — Loading`;
   }
 
+  // ID 5 may not start with the existing frame-local storage shim: its client
+  // and integrated-server worker otherwise fall back to separate RAM disks.
+  // The active host must be registered by the unsandboxed launcher first.
+  function preflightEaglerStorage() {
+    const protocol = 'pm-eagler-storage-v1';
+    const namespace = 'eaglercraft-26.2-0.5';
+    return new Promise((resolve, reject) => {
+      if (!window.parent || window.parent === window) {
+        reject(new Error('Persistent storage requires the PenguinMod host bridge.'));
+        return;
+      }
+      let channel = null;
+      const timeout = setTimeout(() => finish(new Error('Persistent storage host did not respond.')), 8000);
+      function finish(error, snapshot) {
+        clearTimeout(timeout);
+        window.removeEventListener('message', receive);
+        if (error) reject(error); else resolve(snapshot);
+      }
+      function receive(event) {
+        const data = event.data;
+        if (event.source !== window.parent || !data || data.protocol !== protocol || data.namespace !== namespace) return;
+        if (data.type === 'connect' && channel === null && typeof data.channel === 'string' && data.channel.length >= 16) {
+          channel = data.channel;
+          try {
+            window.parent.postMessage({ protocol, namespace, channel, type: 'request', id: 1, op: 'preflight' }, '*');
+          } catch (error) { finish(error); }
+        } else if (data.type === 'response' && channel !== null && data.channel === channel && data.id === 1) {
+          if (!data.ok) finish(new Error(data.error || 'Persistent storage preflight failed.'));
+          else if (!data.result || typeof data.result !== 'object' || Array.isArray(data.result)) finish(new Error('Invalid preference snapshot.'));
+          else finish(null, data.result);
+        }
+      }
+      window.addEventListener('message', receive);
+      try { window.parent.postMessage({ protocol, namespace, type: 'ready' }, '*'); }
+      catch (error) { finish(error); }
+    });
+  }
+
   async function loadGame(gameId, game) {
     notice.hidden = true;
     if (activeZipSession && activeZipSession.timer) clearTimeout(activeZipSession.timer);
@@ -1625,6 +1663,14 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     activeController = new AbortController();
     loadTimer = setTimeout(() => activeController && activeController.abort(), 5 * 60 * 1000);
     try {
+      if (gameId === '5') {
+        fail('Checking persistent storage for Eaglercraft ID 5…');
+        await preflightEaglerStorage();
+        // Do not mistake a successful host preflight for a working filesystem.
+        // Until the client and worker adapters are connected, stop instead of
+        // launching a volatile world or claiming persistence works.
+        throw new Error('Persistent storage adapter is not connected yet. ID 5 cannot be started safely.');
+      }
       const response = await fetch(game.url, {
         method: 'GET',
         mode: 'cors',

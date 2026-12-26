@@ -3,7 +3,7 @@
  *
  * This module must be installed by an unsandboxed PenguinMod extension that
  * owns the launcher frame. It is not a complete PenguinMod extension yet.
- * See README_eagler_id5_storage.md before using it.
+ * The client and worker adapters are not implemented; ID 5 remains blocked.
  */
 (function (root, factory) {
   'use strict';
@@ -186,8 +186,18 @@
       const session = active;
       const message = event.data;
       if (!session || event.source !== session.source || !message || message.protocol !== PROTOCOL ||
-          message.channel !== session.channel || message.namespace !== NAMESPACE ||
-          !Number.isSafeInteger(message.id) || message.id <= session.lastId || message.type !== 'request') return;
+          message.namespace !== NAMESPACE) return;
+      if (message.type === 'ready') {
+        try {
+          session.source.postMessage({ protocol: PROTOCOL, type: 'connect', channel: session.channel,
+            namespace: NAMESPACE }, '*');
+        } catch (error) {
+          if (typeof session.onError === 'function') session.onError(error);
+        }
+        return;
+      }
+      if (message.channel !== session.channel || !Number.isSafeInteger(message.id) ||
+          message.id <= session.lastId || message.type !== 'request') return;
       session.lastId = message.id;
       const reply = (ok, value) => {
         if (active !== session) return;

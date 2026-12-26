@@ -15,9 +15,16 @@ if (!executablePath) throw new Error('Set EAGLER_CHROMIUM to a Chromium executab
 
 (async () => {
   const server = http.createServer((req, res) => {
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    if (!req.url.startsWith('/loader.html')) { res.writeHead(404); res.end(); return; }
-    fs.createReadStream(path.join(root, 'loader.html')).pipe(res);
+    if (req.url === '/host.js') {
+      res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      fs.createReadStream(path.join(root, 'penguinmod_repo_game_loader.js')).pipe(res);
+    } else if (req.url.startsWith('/loader.html')) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      fs.createReadStream(path.join(root, 'loader.html')).pipe(res);
+    } else if (req.url === '/host.html') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end('<!doctype html><title>Local bridge test</title>');
+    } else { res.writeHead(404); res.end(); }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   let browser;
@@ -96,43 +103,43 @@ if (!executablePath) throw new Error('Set EAGLER_CHROMIUM to a Chromium executab
     assert.deepEqual(workerProbe, { wrappedCount: 1, booted: true, unrelatedBooted: true, data: [0, 128, 255] });
     console.log('Opaque-origin worker bootstrap/MessageChannel proof of concept passed.');
     const messages = [];
+    let fetched = false;
     page.on('console', msg => messages.push(msg.text()));
-    page.on('pageerror', error => messages.push('PAGEERROR: ' + error.message));
-    let workers = 0;
-    page.on('worker', () => { workers++; });
-    await page.route('**/raw.githubusercontent.com/**/eaglercraft-26.2-0.5.html', route => route.fulfill({
-      status: 200, headers: { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'text/html' },
-      body: fs.readFileSync(path.join(root, 'eaglercraft-26.2-0.5.html'))
-    }));
+    await page.route('**/raw.githubusercontent.com/**/eaglercraft-26.2-0.5.html', async route => {
+      fetched = true;
+      await route.abort();
+    });
     await page.goto(`http://127.0.0.1:${server.address().port}/loader.html?5&size=large`);
-    async function waitForLog(pattern, timeout = 60000) {
-      const start = Date.now();
-      while (!messages.some(message => pattern.test(message))) {
-        if (Date.now() - start >= timeout) throw new Error(`Timed out waiting for ${pattern}. Recent logs:\n${messages.slice(-20).join('\n')}`);
-        await new Promise(resolve => setTimeout(resolve, 200));
-      }
-    }
-    await waitForLog(/Using RAMDisk filesystem for database "worlds"/);
-    assert(messages.some(message => /SecurityError: Failed to execute 'open' on 'IDBFactory'/.test(message)));
-    console.log('Observed opaque-origin IndexedDB denial and worlds RAM fallback in ID 5.');
-    if (process.argv.includes('--worker')) {
-      // This build starts at profile setup in a fresh temporary browser context.
-      // Pixel coordinates correspond to the viewport above; UI changes may require updates.
-      await waitForLog(/eagler-present: fullscreen-quad present pipeline ready/);
-      await page.waitForTimeout(2500);
-      await page.mouse.click(500, 665); // Profile: Done
-      await page.waitForTimeout(1200);
-      await page.mouse.click(500, 590); // Default username: Continue Anyway
-      await page.waitForTimeout(1200);
-      await page.mouse.click(500, 372); // Singleplayer
-      await waitForLog(/Worker thread reported boot OK/, 90000);
-      assert(messages.some(message => /serverWorker mode ENABLED/.test(message)));
-      assert(messages.filter(message => /Using RAMDisk filesystem for database "worlds"/.test(message)).length >= 2,
-        'Expected both page and server-worker worlds fallbacks');
-      assert(workers > 0);
-      console.log('Observed server-worker boot and a separate worlds RAM fallback.');
-    }
-    console.log('This is a baseline diagnostic; persistence and save/reload were not tested.');
+    const notice = page.locator('#notice');
+    await notice.waitFor({ state: 'visible', timeout: 10000 });
+    assert.match(await notice.innerText(), /requires the PenguinMod host bridge/);
+    assert.equal(fetched, false);
+    assert(!messages.some(message => /Using RAMDisk filesystem/.test(message)));
+    console.log('ID 5 is blocked before game fetch when no persistent host is available.');
+
+    // Exercise the real host component and a sandboxed srcdoc launcher. This
+    // is a minimal test harness, not the missing PenguinMod extension.
+    await page.goto(`http://127.0.0.1:${server.address().port}/host.html`);
+    await page.addScriptTag({ url: '/host.js' });
+    await page.evaluate(async () => {
+      const html = await (await fetch('/loader.html')).text();
+      const frame = document.createElement('iframe');
+      frame.name = 'penguinmod-game:5:size=large';
+      frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups allow-pointer-lock');
+      document.body.appendChild(frame);
+      window.bridge = EaglerId5HostStorage.createHostBridge({ hostWindow: window, indexedDB, IDBKeyRange });
+      window.bridge.setActiveFrame(frame.contentWindow, crypto.randomUUID());
+      frame.srcdoc = html;
+    });
+    const embeddedNotice = page.frameLocator('iframe').locator('#notice');
+    await embeddedNotice.waitFor({ state: 'visible', timeout: 15000 });
+    await embeddedNotice.filter({ hasText: 'adapter is not connected yet' }).waitFor({ state: 'visible', timeout: 15000 });
+    const dbNames = await page.evaluate(async () => (await indexedDB.databases()).map(db => db.name));
+    assert(dbNames.includes('pm_repo_game_loader_eagler_storage_v1'));
+    assert.equal(fetched, false);
+    assert(!messages.some(message => /Using RAMDisk filesystem/.test(message)));
+    console.log('Sandboxed loader completed a real IndexedDB host preflight and remained blocked without adapters.');
+    console.log('This is a fail-closed diagnostic; the game cannot yet launch and persistence was not tested.');
   } finally {
     if (browser) await browser.close();
     await new Promise(resolve => server.close(resolve));
