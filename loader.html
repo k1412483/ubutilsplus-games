@@ -61,6 +61,8 @@
   let activeController = null;
   let activeBlobURL = null;
   let loadTimer = null;
+  let activeEaglerSession = null;
+  let eaglerStorageFailure = null;
 
   function fail(message) {
     notice.textContent = message;
@@ -1465,7 +1467,7 @@
 </scr` + `ipt>`;
   }
 
-  async function prepareLargeGameBlob(sourceBlob, baseURL, gameId, game) {
+  async function prepareLargeGameBlob(sourceBlob, baseURL, gameId, game, eaglerShim = '') {
     const policy = gamePolicyFor(game);
     const path = String(game && game.path || '').split('/').pop().toLowerCase();
     if (policy.rollingSky) {
@@ -1486,7 +1488,7 @@
     const isSMC = policy.superMarioConstruct || path === 'super-mario-construct.html';
     const fileBase = isSMC ? 'file:///__pm_smc__/' : baseURL;
     const baseTag = `<base href="${escapeAttribute(fileBase)}">`;
-    const storageShim = memoryStorageShimForGame(gameId);
+    const storageShim = gameId === '5' ? eaglerShim : memoryStorageShimForGame(gameId);
     const constructShim = isSMC ? superMarioConstructWorkerShim() : '';
     const gameFourCSS = path === 'mausland-sharks.html' ? `<style>
 html,body{width:100%;height:100%;margin:0;overflow:hidden}
@@ -1645,7 +1647,7 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
         } else if (data.type === 'response' && channel !== null && data.channel === channel && data.id === 1) {
           if (!data.ok) finish(new Error(data.error || 'Persistent storage preflight failed.'));
           else if (!data.result || typeof data.result !== 'object' || Array.isArray(data.result)) finish(new Error('Invalid preference snapshot.'));
-          else finish(null, data.result);
+          else finish(null, { channel, preferences: data.result });
         }
       }
       window.addEventListener('message', receive);
@@ -1654,8 +1656,80 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     });
   }
 
+  const EAGLER_OPERATIONS = new Set(['open', 'open-schema', 'commit-schema', 'get', 'put', 'count', 'list', 'delete', 'delete-range', 'batch', 'pref-put', 'pref-delete', 'pref-clear']);
+
+  function stopEaglerStorage(message) {
+    const session = activeEaglerSession;
+    if (!session) return;
+    activeEaglerSession = null;
+    for (const pending of session.pending.values()) clearTimeout(pending.timer);
+    session.pending.clear();
+    eaglerStorageFailure = `Eaglercraft persistent storage failed. The game was stopped to protect your worlds.\n${message}`;
+    if (activeController) activeController.abort();
+    gameFrame.src = 'about:blank';
+    fail(eaglerStorageFailure);
+  }
+
+  async function prepareEaglerStorage(signal) {
+    const host = await preflightEaglerStorage();
+    if (!window.crypto || typeof window.crypto.getRandomValues !== 'function') throw new Error('Secure random values are unavailable.');
+    const random = new Uint8Array(24);
+    window.crypto.getRandomValues(random);
+    const secret = Array.from(random, byte => byte.toString(16).padStart(2, '0')).join('');
+    const sources = await Promise.all(['eagler_id5_indexeddb_adapter.js', 'eagler_id5_runtime.js'].map(async path => {
+      const response = await fetch(gameURLFromPath(path), { mode: 'cors', credentials: 'omit', cache: 'no-store', signal });
+      if (!response.ok) throw new Error(`Could not load ID 5 storage component ${path} (HTTP ${response.status}).`);
+      const source = await response.text();
+      if (!source || source.length > 1024 * 1024 || /<\/script/i.test(source)) throw new Error(`Invalid ID 5 storage component ${path}.`);
+      return source;
+    }));
+    activeEaglerSession = { channel: host.channel, secret, nextHostId: 1, lastGameId: 0, pending: new Map() };
+    const config = JSON.stringify({ secret, preferences: host.preferences, adapterSource: sources[0], runtimeSource: sources[1] })
+      .replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    return `<script>\n${sources[0]}\n${sources[1]}\nEaglerId5Runtime.installGame(${config});\n</scr` + `ipt>`;
+  }
+
+  window.addEventListener('message', event => {
+    const session = activeEaglerSession;
+    const data = event.data;
+    if (!session || !data || typeof data !== 'object') return;
+    if (event.source === gameFrame.contentWindow && data.secret === session.secret) {
+      if (data.type === 'pm-id5-fatal') { stopEaglerStorage(String(data.message || 'Client storage error.')); return; }
+      if (data.type !== 'pm-id5-request' || !Number.isSafeInteger(data.id) || data.id <= session.lastGameId ||
+          !EAGLER_OPERATIONS.has(data.op) || !data.payload || typeof data.payload !== 'object' || Array.isArray(data.payload)) return;
+      session.lastGameId = data.id;
+      const hostId = ++session.nextHostId;
+      const timer = setTimeout(() => stopEaglerStorage('The storage host did not acknowledge a request.'), 45000);
+      session.pending.set(hostId, { gameId: data.id, timer });
+      const buffers = [];
+      if (data.payload.bytes instanceof ArrayBuffer) buffers.push(data.payload.bytes);
+      for (const item of Array.isArray(data.payload.operations) ? data.payload.operations : []) {
+        if (item && item.bytes instanceof ArrayBuffer) buffers.push(item.bytes);
+      }
+      try {
+        window.parent.postMessage({ ...data.payload, protocol: 'pm-eagler-storage-v1', namespace: 'eaglercraft-26.2-0.5',
+          channel: session.channel, type: 'request', id: hostId, op: data.op }, '*', buffers);
+      } catch (error) { stopEaglerStorage(String(error && error.message || error)); }
+    } else if (event.source === window.parent && data.protocol === 'pm-eagler-storage-v1' &&
+        data.namespace === 'eaglercraft-26.2-0.5' && data.channel === session.channel && data.type === 'response' &&
+        Number.isSafeInteger(data.id) && typeof data.ok === 'boolean') {
+      const pending = session.pending.get(data.id);
+      if (!pending) return;
+      session.pending.delete(data.id); clearTimeout(pending.timer);
+      if (!data.ok) { stopEaglerStorage(String(data.error || 'Storage request failed.')); return; }
+      try {
+        gameFrame.contentWindow.postMessage({ type: 'pm-id5-response', secret: session.secret, id: pending.gameId,
+          ok: true, result: data.result }, '*', data.result instanceof ArrayBuffer ? [data.result] : []);
+      } catch (error) { stopEaglerStorage(String(error && error.message || error)); }
+    }
+  });
+  window.addEventListener('beforeunload', event => {
+    if (activeEaglerSession && activeEaglerSession.pending.size) { event.preventDefault(); event.returnValue = ''; }
+  });
+
   async function loadGame(gameId, game) {
     notice.hidden = true;
+    if (gameId === '5') eaglerStorageFailure = null;
     if (activeZipSession && activeZipSession.timer) clearTimeout(activeZipSession.timer);
     activeZipSession = null;
     const bufferMode = getBufferMode();
@@ -1663,13 +1737,11 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     activeController = new AbortController();
     loadTimer = setTimeout(() => activeController && activeController.abort(), 5 * 60 * 1000);
     try {
+      let eaglerShim = '';
       if (gameId === '5') {
         fail('Checking persistent storage for Eaglercraft ID 5…');
-        await preflightEaglerStorage();
-        // Do not mistake a successful host preflight for a working filesystem.
-        // Until the client and worker adapters are connected, stop instead of
-        // launching a volatile world or claiming persistence works.
-        throw new Error('Persistent storage adapter is not connected yet. ID 5 cannot be started safely.');
+        eaglerShim = await prepareEaglerStorage(activeController.signal);
+        notice.hidden = true;
       }
       const response = await fetch(game.url, {
         method: 'GET',
@@ -1694,8 +1766,8 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
         sourceHTML = await readHTML(response, activeController.signal, bufferMode);
       } else {
         const sourceBlob = await readHTMLBlob(response, activeController.signal, bufferMode);
-        if (policy.blobBacked || sourceBlob.size > MAX_BUFFER_BYTES) {
-          const preparedBlob = await prepareLargeGameBlob(sourceBlob, sourceBaseURL, gameId, game);
+        if (gameId === '5' || policy.blobBacked || sourceBlob.size > MAX_BUFFER_BYTES) {
+          const preparedBlob = await prepareLargeGameBlob(sourceBlob, sourceBaseURL, gameId, game, eaglerShim);
           if (activeBlobURL) URL.revokeObjectURL(activeBlobURL);
           activeBlobURL = URL.createObjectURL(preparedBlob);
           gameFrame.src = activeBlobURL;
@@ -1718,6 +1790,11 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
       gameFrame.srcdoc = html;
       document.title = `${game.name} — Game`;
     } catch (error) {
+      if (gameId === '5' && activeEaglerSession) {
+        for (const pending of activeEaglerSession.pending.values()) clearTimeout(pending.timer);
+        activeEaglerSession = null;
+      }
+      if (gameId === '5' && eaglerStorageFailure) { fail(eaglerStorageFailure); return; }
       const message = error && error.name === 'AbortError'
         ? 'Loading timed out or was cancelled.'
         : (error && error.message ? error.message : String(error));
@@ -1763,6 +1840,10 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     if (activeController) activeController.abort();
     if (activeZipSession && activeZipSession.timer) clearTimeout(activeZipSession.timer);
     activeZipSession = null;
+    if (activeEaglerSession) {
+      for (const pending of activeEaglerSession.pending.values()) clearTimeout(pending.timer);
+      activeEaglerSession = null;
+    }
     if (activeBlobURL) {
       URL.revokeObjectURL(activeBlobURL);
       activeBlobURL = null;

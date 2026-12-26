@@ -1,5 +1,5 @@
 'use strict';
-// Baseline invariants only: see TODOs for the missing end-to-end bridge.
+// Loader and host integration tests with a simulated sandboxed game frame.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -17,7 +17,7 @@ test('loader script parses and preserves ID 5 mapping and sandbox', () => {
   assert.doesNotMatch(frame[0], /allow-same-origin/);
 });
 
-test.todo('ID 5 client adapter, worker integration and ArrayBuffer relay are implemented');
+
 
 test('new development files are not discovered as games', async () => {
   const script = html.match(/<script>\s*([\s\S]*?)\s*<\/script>/i)[1];
@@ -25,7 +25,8 @@ test('new development files are not discovered as games', async () => {
     'eaglercraft-26.2-0.5.html', 'loader.html', 'penguinmod_repo_game_loader.js',
     'package.json', 'package-lock.json', '.gitignore', 'README_eagler_id5_storage.md',
     'test_loader_runtime.cjs', 'test_eagler_storage_bridge.cjs', 'test_eagler_browser_probe.cjs',
-    'eagler_id5_indexeddb_adapter.js', 'test_eagler_idb_adapter.cjs', 'test_eagler_actual_game_probe.cjs',
+    'eagler_id5_indexeddb_adapter.js', 'eagler_id5_runtime.js', 'penguinmod_repo_game_loader_extension.js',
+    'test_eagler_idb_adapter.cjs', 'test_eagler_actual_game_probe.cjs', 'test_eagler_extension_probe.cjs',
     'new-game.html'
   ];
   const context = {
@@ -41,46 +42,80 @@ test('new development files are not discovered as games', async () => {
     ['eaglercraft-26.2-0.5.html', 'new-game.html'].sort());
 });
 
-test('ID 5 preflight reaches the registered host but does not launch without adapters', async () => {
+test('ID 5 preflights, injects runtime and relays binary data through the registered host', async () => {
   const { IDBFactory, IDBKeyRange } = require('fake-indexeddb');
   const { createHostBridge } = require('./penguinmod_repo_game_loader.js');
   let hostListener;
   const listeners = new Set();
-  const messages = [];
+  const replies = [];
   const notice = {};
-  let fetched = false;
+  let prepared;
+  const TestURL = class extends URL {};
+  TestURL.createObjectURL = blob => { prepared = blob; return 'blob:test'; };
+  TestURL.revokeObjectURL = () => {};
   const hostWindow = {
     addEventListener(type, listener) { if (type === 'message') hostListener = listener; },
     removeEventListener() {}
   };
-  const parent = { postMessage(data) {
-    messages.push(data);
-    queueMicrotask(() => hostListener({ source: child, data }));
-  } };
+  const parent = { postMessage(data) { queueMicrotask(() => hostListener({ source: child, data })); } };
   const child = {
-    location: { search: '' }, parent,
+    location: { search: '?5&large=1' }, parent, crypto: require('node:crypto').webcrypto,
     addEventListener(type, listener) { if (type === 'message') listeners.add(listener); },
     removeEventListener(type, listener) { if (type === 'message') listeners.delete(listener); },
     postMessage(data) { queueMicrotask(() => { for (const listener of [...listeners]) listener({ source: parent, data }); }); }
   };
+  const gameWindow = { postMessage(data) { replies.push(data); } };
+  const frame = { contentWindow: gameWindow };
   const host = createHostBridge({ hostWindow, indexedDB: new IDBFactory(), IDBKeyRange });
   host.setActiveFrame(child, 'unpredictable-host-channel-for-test');
   const script = html.match(/<script>\s*([\s\S]*?)\s*<\/script>/i)[1];
   const context = {
-    Blob, TextEncoder, URL, URLSearchParams, AbortController, setTimeout, clearTimeout,
+    Blob, TextEncoder, URL: TestURL, URLSearchParams, AbortController, setTimeout, clearTimeout, Uint8Array, ArrayBuffer,
     window: child,
-    document: { getElementById(id) { return id === 'notice' ? notice : {}; } },
-    fetch() { fetched = true; throw new Error('Unexpected game fetch'); }
+    document: { getElementById(id) { return id === 'notice' ? notice : frame; } },
+    fetch: async url => {
+      if (url.includes('eagler_id5_')) return new Response(fs.readFileSync(require('node:path').join(__dirname, new URL(url).pathname.split('/').pop()), 'utf8'));
+      return new Response('<html><head></head><body><!--' + 'x'.repeat(140000) + '--></body></html>');
+    }
   };
-  vm.runInNewContext(script.replace('  initializeLoader();', '  globalThis.loadGame = loadGame;'), context);
+  vm.runInNewContext(script.replace('  initializeLoader();', '  globalThis.loadGame = loadGame; globalThis.getSession = () => activeEaglerSession;'), context);
   try {
-    await context.loadGame('5', { url: 'https://example.test/game.html', path: 'eaglercraft-26.2-0.5.html' });
-    assert.equal(fetched, false);
-    assert.match(notice.textContent, /adapter is not connected yet/);
-    assert.equal(notice.hidden, false);
-    assert.ok(messages.some(m => m.type === 'ready'));
-    assert.ok(messages.some(m => m.type === 'request' && m.op === 'preflight' && m.id === 1));
+    await context.loadGame('5', { url: 'https://example.test/game.html', path: 'eaglercraft-26.2-0.5.html', name: 'ID 5' });
+    assert.equal(frame.src, 'blob:test');
+    const output = await prepared.text();
+    assert.ok(output.includes('EaglerId5Runtime.installGame('));
+    assert.ok(output.includes('createAdapter'));
+    const session = context.getSession();
+    const send = (source, data) => { for (const listener of [...listeners]) listener({ source, data }); };
+    send({}, { type: 'pm-id5-request', secret: session.secret, id: 1, op: 'pref-put', payload: { key: 'x', value: 'forged' } });
+    send(gameWindow, { type: 'pm-id5-request', secret: 'wrong', id: 1, op: 'pref-put', payload: { key: 'x', value: 'forged' } });
+    send(gameWindow, { type: 'pm-id5-request', secret: session.secret, id: 1, op: 'put', payload: { databaseName: 'world', path: 'level.dat', bytes: new Uint8Array([7, 9]).buffer } });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].id, 1);
+    send(gameWindow, { type: 'pm-id5-request', secret: session.secret, id: 2, op: 'get', payload: { databaseName: 'world', path: 'level.dat' } });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.deepEqual(Array.from(new Uint8Array(replies[1].result)), [7, 9]);
+    assert.equal(session.lastGameId, 2);
+    send(gameWindow, { type: 'pm-id5-request', secret: session.secret, id: 3, op: 'pref-put', payload: { key: 'invalid', value: 42 } });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(frame.src, 'about:blank');
+    assert.match(notice.textContent, /persistent storage failed/i);
+    assert.equal(context.getSession(), null);
   } finally { host.dispose(); }
+});
+
+test('preference storage supports the Storage API and forwards writes', () => {
+  const { storage } = require('./eagler_id5_runtime.js');
+  const writes = [];
+  const prefs = storage({ volume: '0.4' }, (op, payload) => writes.push({ op, payload }));
+  assert.equal(prefs.getItem('volume'), '0.4');
+  prefs.sound = 2;
+  assert.equal(prefs.getItem('sound'), '2');
+  delete prefs.volume;
+  assert.equal(prefs.length, 1);
+  prefs.clear();
+  assert.deepEqual(writes.map(x => x.op), ['pref-put', 'pref-delete', 'pref-clear']);
 });
 
 test('ID 5 without an embedding host fails closed before fetching the game', async () => {

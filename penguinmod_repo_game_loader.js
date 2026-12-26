@@ -1,9 +1,8 @@
 /*
  * Eaglercraft ID 5 host-storage bridge (integration component).
  *
- * This module must be installed by an unsandboxed PenguinMod extension that
- * owns the launcher frame. It is not a complete PenguinMod extension yet.
- * The client and worker adapters are not implemented; ID 5 remains blocked.
+ * Installed by the unsandboxed PenguinMod extension that owns the loader frame.
+ * The game and worker use a restricted message relay to this host.
  */
 (function (root, factory) {
   'use strict';
