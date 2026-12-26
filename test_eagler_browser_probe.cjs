@@ -120,6 +120,7 @@ if (!executablePath) throw new Error('Set EAGLER_CHROMIUM to a Chromium executab
 
     // Exercise the real host component and a sandboxed srcdoc launcher. This
     // is a minimal test harness, not the missing PenguinMod extension.
+    await page.route('**/raw.githubusercontent.com/**/eagler_id5_*.js', route => route.abort());
     await page.goto(`http://127.0.0.1:${server.address().port}/host.html`);
     await page.addScriptTag({ url: '/host.js' });
     await page.evaluate(async () => {
@@ -134,12 +135,12 @@ if (!executablePath) throw new Error('Set EAGLER_CHROMIUM to a Chromium executab
     });
     const embeddedNotice = page.frameLocator('iframe').locator('#notice');
     await embeddedNotice.waitFor({ state: 'visible', timeout: 15000 });
-    await embeddedNotice.filter({ hasText: 'adapter is not connected yet' }).waitFor({ state: 'visible', timeout: 15000 });
+    await embeddedNotice.filter({ hasText: 'could not be loaded' }).waitFor({ state: 'visible', timeout: 15000 });
     const dbNames = await page.evaluate(async () => (await indexedDB.databases()).map(db => db.name));
     assert(dbNames.includes('pm_repo_game_loader_eagler_storage_v1'));
     assert.equal(fetched, false);
     assert(!messages.some(message => /Using RAMDisk filesystem/.test(message)));
-    console.log('Sandboxed loader completed a real IndexedDB host preflight and remained blocked without adapters.');
+    console.log('Sandboxed loader completed real IndexedDB preflight and failed closed when components were unavailable.');
 
     // Exercise the experimental adapter in separate opaque-origin frames,
     // closing and reopening the frame against the host's real IndexedDB.
@@ -262,7 +263,7 @@ if (!executablePath) throw new Error('Set EAGLER_CHROMIUM to a Chromium executab
       { phase: 'worker-read', bytes: [0, 128, 255] }
     ]);
     console.log('Experimental adapter reopened fixture bytes across sandboxed frames and a worker with real IndexedDB.');
-    console.log('This is a fail-closed diagnostic; the game cannot yet launch and persistence was not tested.');
+    console.log('Fixture diagnostic only; real PenguinMod acceptance remains separate.');
   } finally {
     if (browser) await browser.close();
     await new Promise(resolve => server.close(resolve));

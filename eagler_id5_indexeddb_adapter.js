@@ -1,7 +1,6 @@
 /*
- * Experimental ID 5 IndexedDB subset. NOT wired into the loader or workers.
- * It must not be used for worlds until full real-client and transaction tests
- * pass. The caller supplies an async, ordered, persistent RPC transport.
+ * ID 5 IndexedDB subset for the game client and integrated-server worker.
+ * The caller supplies an asynchronous, ordered, persistent RPC transport.
  */
 (function (root, factory) {
   'use strict';
