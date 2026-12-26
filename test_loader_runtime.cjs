@@ -25,6 +25,7 @@ test('new development files are not discovered as games', async () => {
     'eaglercraft-26.2-0.5.html', 'loader.html', 'penguinmod_repo_game_loader.js',
     'package.json', 'package-lock.json', '.gitignore', 'README_eagler_id5_storage.md',
     'test_loader_runtime.cjs', 'test_eagler_storage_bridge.cjs', 'test_eagler_browser_probe.cjs',
+    'eagler_id5_indexeddb_adapter.js', 'test_eagler_idb_adapter.cjs', 'test_eagler_actual_game_probe.cjs',
     'new-game.html'
   ];
   const context = {

@@ -259,3 +259,44 @@ test('batch abort rolls back earlier queued writes on a clone failure', async ()
   assert.equal(ok(await h.send('get', { databaseName: 'worlds', path: 'should-not-commit' })), null);
   h.bridge.dispose();
 });
+
+test('batch prefix deletion and exact deletion commit atomically without deleting siblings', async () => {
+  const h = setup();
+  const data = new Uint8Array([42]).buffer;
+  for (const path of ['worlds/a', 'worlds/a/level.dat', 'worlds/a/chunk', 'worlds/ab/level.dat'])
+    ok(await h.send('put', { databaseName: 'worlds', path, bytes: data }));
+  ok(await h.send('batch', { databaseName: 'worlds', operations: [
+    { op: 'delete', path: 'worlds/a' },
+    { op: 'delete-range', lower: 'worlds/a/', upper: 'worlds/a/\uffff' }
+  ] }));
+  assert.deepEqual(ok(await h.send('list', { databaseName: 'worlds' })), ['worlds/ab/level.dat']);
+  h.bridge.dispose();
+});
+
+test('schema metadata upgrade preserves existing version-one files and preferences', async () => {
+  const factory = new IDBFactory();
+  const legacy = await new Promise((resolve, reject) => {
+    const request = factory.open(DATABASE, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore('files', { keyPath: ['namespace', 'databaseName', 'path'] });
+      request.result.createObjectStore('preferences', { keyPath: ['namespace', 'key'] });
+    };
+    request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+  });
+  await new Promise((resolve, reject) => {
+    const tx = legacy.transaction(['files', 'preferences'], 'readwrite');
+    tx.objectStore('files').put({ namespace: NAMESPACE, databaseName: 'worlds', path: 'level.dat', bytes: new Uint8Array([7]).buffer });
+    tx.objectStore('preferences').put({ namespace: NAMESPACE, key: 'volume', value: '60' });
+    tx.oncomplete = resolve; tx.onabort = () => reject(tx.error);
+  });
+  legacy.close();
+  const h = setup(factory);
+  try {
+    assert.equal(ok(await h.send('preflight')).volume, '60');
+    assert.deepEqual([...new Uint8Array(ok(await h.send('get', { databaseName: 'worlds', path: 'level.dat' })))], [7]);
+    assert.equal(ok(await h.send('open-schema', { databaseName: 'worlds' })).created, true);
+    ok(await h.send('commit-schema', { databaseName: 'worlds' }));
+    assert.equal(ok(await h.send('open-schema', { databaseName: 'worlds' })).created, false);
+    assert.equal(ok(await h.send('open-schema', { databaseName: 'resourcePacks' })).created, true);
+  } finally { h.bridge.dispose(); }
+});

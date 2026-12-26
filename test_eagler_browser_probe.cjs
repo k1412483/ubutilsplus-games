@@ -15,9 +15,10 @@ if (!executablePath) throw new Error('Set EAGLER_CHROMIUM to a Chromium executab
 
 (async () => {
   const server = http.createServer((req, res) => {
-    if (req.url === '/host.js') {
+    if (req.url === '/host.js' || req.url === '/adapter.js') {
       res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
-      fs.createReadStream(path.join(root, 'penguinmod_repo_game_loader.js')).pipe(res);
+      const file = req.url === '/host.js' ? 'penguinmod_repo_game_loader.js' : 'eagler_id5_indexeddb_adapter.js';
+      fs.createReadStream(path.join(root, file)).pipe(res);
     } else if (req.url.startsWith('/loader.html')) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       fs.createReadStream(path.join(root, 'loader.html')).pipe(res);
@@ -139,6 +140,128 @@ if (!executablePath) throw new Error('Set EAGLER_CHROMIUM to a Chromium executab
     assert.equal(fetched, false);
     assert(!messages.some(message => /Using RAMDisk filesystem/.test(message)));
     console.log('Sandboxed loader completed a real IndexedDB host preflight and remained blocked without adapters.');
+
+    // Exercise the experimental adapter in separate opaque-origin frames,
+    // closing and reopening the frame against the host's real IndexedDB.
+    const adapterResults = await page.evaluate(async () => {
+      const adapterSource = await (await fetch('/adapter.js')).text();
+      function client(config) {
+        const { channel, phase } = config;
+        const protocol = 'pm-eagler-storage-v1';
+        const namespace = 'eaglercraft-26.2-0.5';
+        let id = 0;
+        const pending = new Map();
+        addEventListener('message', event => {
+          const data = event.data;
+          if (event.source !== parent || !data || data.protocol !== protocol || data.namespace !== namespace ||
+              data.channel !== channel || data.type !== 'response' || !pending.has(data.id)) return;
+          const pair = pending.get(data.id); pending.delete(data.id);
+          data.ok ? pair.resolve(data.result) : pair.reject(new Error(data.error));
+        });
+        function rpc(op, payload) {
+          return new Promise((resolve, reject) => {
+            const requestId = ++id;
+            pending.set(requestId, { resolve, reject });
+            const transfers = [];
+            for (const item of (payload.operations || [])) if (item.bytes instanceof ArrayBuffer) transfers.push(item.bytes);
+            parent.postMessage({ ...payload, protocol, namespace, channel, type: 'request', id: requestId, op }, '*', transfers);
+          });
+        }
+        function done(result) { parent.postMessage({ fixtureResult: result }, '*'); }
+        if (phase === 'worker-read') {
+          // This is a small test worker, not the packaged game worker.
+          function workerEntry() {
+            self.addEventListener('message', event => {
+              if (!event.data || !event.data.fixtureInit) return;
+              event.stopImmediatePropagation();
+              const port = event.ports[0];
+              let id = 0;
+              const pending = new Map();
+              port.onmessage = reply => {
+                const data = reply.data;
+                const pair = pending.get(data.id);
+                if (!pair) return;
+                pending.delete(data.id);
+                data.ok ? pair.resolve(data.result) : pair.reject(new Error(data.error));
+              };
+              function rpc(op, payload) {
+                return new Promise((resolve, reject) => {
+                  const requestId = ++id;
+                  pending.set(requestId, { resolve, reject });
+                  port.postMessage({ kind: 'request', id: requestId, op, payload });
+                });
+              }
+              function done(result) { port.postMessage({ kind: 'done', result }); }
+              const adapter = EaglerId5IndexedDB.createAdapter({ rpc, onFatal: error => done({ error: error.message }) });
+              const request = adapter.open('browser-fixture-worlds', 1);
+              request.addEventListener('success', () => {
+                const tx = request.result.transaction('filesystem', 'readonly');
+                const get = tx.objectStore('filesystem').get(['worlds/test/level.dat']);
+                get.addEventListener('success', () => done({ phase: 'worker-read', bytes: Array.from(new Uint8Array(get.result.data)) }));
+                tx.addEventListener('abort', () => done({ error: tx.error.message }));
+              });
+              request.addEventListener('error', () => done({ error: request.error.message }));
+            });
+          }
+          const blob = new Blob([config.workerSource, '\n(', workerEntry.toString(), ')()'], { type: 'text/javascript' });
+          const url = URL.createObjectURL(blob);
+          const worker = new Worker(url);
+          const pair = new MessageChannel();
+          pair.port1.onmessage = async event => {
+            const data = event.data;
+            if (data.kind === 'done') { worker.terminate(); URL.revokeObjectURL(url); done(data.result); return; }
+            if (data.kind !== 'request') return;
+            try {
+              const value = await rpc(data.op, data.payload);
+              pair.port1.postMessage({ id: data.id, ok: true, result: value }, value instanceof ArrayBuffer ? [value] : []);
+            } catch (error) { pair.port1.postMessage({ id: data.id, ok: false, error: error.message }); }
+          };
+          worker.postMessage({ fixtureInit: true }, [pair.port2]);
+          return;
+        }
+        const adapter = EaglerId5IndexedDB.createAdapter({ rpc, onFatal: error => done({ error: error.message }) });
+        const request = adapter.open('browser-fixture-worlds', 1);
+        request.addEventListener('upgradeneeded', () => request.result.createObjectStore('filesystem', { keyPath: 'path' }));
+        request.addEventListener('error', () => done({ error: request.error.message }));
+        request.addEventListener('success', () => {
+          const db = request.result;
+          const tx = db.transaction('filesystem', phase === 'write' ? 'readwrite' : 'readonly');
+          const store = tx.objectStore('filesystem');
+          if (phase === 'write') {
+            store.put({ path: ['worlds/test/level.dat'], data: new Uint8Array([0, 128, 255]).buffer });
+            tx.addEventListener('complete', () => done({ phase, saved: true }));
+          } else {
+            const get = store.get(['worlds/test/level.dat']);
+            get.addEventListener('success', () => done({ phase, bytes: Array.from(new Uint8Array(get.result.data)) }));
+          }
+          tx.addEventListener('abort', () => done({ error: tx.error.message }));
+        });
+      }
+      async function run(phase) {
+        const channel = crypto.randomUUID();
+        const frame = document.createElement('iframe');
+        frame.setAttribute('sandbox', 'allow-scripts');
+        document.body.appendChild(frame);
+        bridge.setActiveFrame(frame.contentWindow, channel);
+        const outcome = new Promise((resolve, reject) => {
+          const timer = setTimeout(() => { window.removeEventListener('message', receive); reject(new Error('Adapter fixture timed out')); }, 10000);
+          function receive(event) {
+            if (event.source !== frame.contentWindow || !event.data || !event.data.fixtureResult) return;
+            clearTimeout(timer); window.removeEventListener('message', receive); resolve(event.data.fixtureResult);
+          }
+          window.addEventListener('message', receive);
+        });
+        frame.srcdoc = '<script>' + adapterSource + '\n(' + client.toString() + ')(' + JSON.stringify({ channel, phase, workerSource: adapterSource }) + ')<\/script>';
+        try { return await outcome; } finally { frame.remove(); bridge.clearActiveFrame(); }
+      }
+      return [await run('write'), await run('read'), await run('worker-read')];
+    });
+    assert.deepEqual(adapterResults, [
+      { phase: 'write', saved: true },
+      { phase: 'read', bytes: [0, 128, 255] },
+      { phase: 'worker-read', bytes: [0, 128, 255] }
+    ]);
+    console.log('Experimental adapter reopened fixture bytes across sandboxed frames and a worker with real IndexedDB.');
     console.log('This is a fail-closed diagnostic; the game cannot yet launch and persistence was not tested.');
   } finally {
     if (browser) await browser.close();

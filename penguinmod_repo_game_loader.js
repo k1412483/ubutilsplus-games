@@ -35,12 +35,13 @@
           if (error) reject(error); else resolve(db);
         }
         let request;
-        try { request = indexedDB.open(DATABASE, 1); }
+        try { request = indexedDB.open(DATABASE, 2); }
         catch (error) { finish(error); return; }
         request.onupgradeneeded = () => {
           const db = request.result;
           if (!db.objectStoreNames.contains('files')) db.createObjectStore('files', { keyPath: ['namespace', 'databaseName', 'path'] });
           if (!db.objectStoreNames.contains('preferences')) db.createObjectStore('preferences', { keyPath: ['namespace', 'key'] });
+          if (!db.objectStoreNames.contains('schemas')) db.createObjectStore('schemas', { keyPath: ['namespace', 'databaseName'] });
         };
         request.onerror = () => finish(request.error || new Error('Persistent storage open failed.'));
         request.onblocked = () => finish(new Error('Persistent storage open blocked by another connection.'));
@@ -121,6 +122,17 @@
       const databaseName = requiredString(message.databaseName, 'database name');
       if (!databaseName) throw new Error('Invalid database name.');
       if (op === 'open') return true;
+      if (op === 'open-schema') {
+        return transaction(db, 'schemas', 'readonly', (store, set) => {
+          const request = store.get([NAMESPACE, databaseName]);
+          request.onsuccess = () => set({ created: !request.result });
+        });
+      }
+      if (op === 'commit-schema') {
+        return transaction(db, 'schemas', 'readwrite', store => {
+          store.put({ namespace: NAMESPACE, databaseName, version: 1 });
+        });
+      }
       if (op === 'batch') {
         // The client can issue several writes/deletes in one IDB transaction.
         // Validate the entire batch before starting so malformed input cannot
@@ -128,7 +140,13 @@
         if (!Array.isArray(message.operations) || message.operations.length > 10000)
           throw new Error('Invalid filesystem batch.');
         const operations = message.operations.map(item => {
-          if (!item || (item.op !== 'put' && item.op !== 'delete')) throw new Error('Invalid batch operation.');
+          if (!item || !['put', 'delete', 'delete-range'].includes(item.op)) throw new Error('Invalid batch operation.');
+          if (item.op === 'delete-range') {
+            const lower = item.lower == null ? '' : requiredString(item.lower, 'lower bound');
+            const upper = item.upper == null ? null : requiredString(item.upper, 'upper bound');
+            if (upper !== null && lower > upper) throw new Error('Invalid file range.');
+            return { op: item.op, lower, upper, lowerOpen: !!item.lowerOpen, upperOpen: !!item.upperOpen };
+          }
           const path = requiredString(item.path, 'file path');
           if (item.op === 'put' && !(item.bytes instanceof ArrayBuffer)) throw new Error('File data must be an ArrayBuffer.');
           return { op: item.op, path, bytes: item.bytes };
@@ -136,7 +154,10 @@
         return transaction(db, 'files', 'readwrite', store => {
           for (const item of operations) {
             if (item.op === 'put') store.put({ namespace: NAMESPACE, databaseName, path: item.path, bytes: item.bytes });
-            else store.delete([NAMESPACE, databaseName, item.path]);
+            else if (item.op === 'delete') store.delete([NAMESPACE, databaseName, item.path]);
+            else store.delete(IDBKeyRange.bound([NAMESPACE, databaseName, item.lower],
+              item.upper === null ? [NAMESPACE, databaseName, []] : [NAMESPACE, databaseName, item.upper],
+              item.lowerOpen, item.upper === null ? true : item.upperOpen));
           }
         });
       }
