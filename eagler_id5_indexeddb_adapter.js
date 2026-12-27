@@ -70,6 +70,18 @@
       });
     }
     function report(error) { try { onFatal(error); } catch (_) {} }
+    // Transaction RPCs must reach the host in transaction-creation order.
+    // The host bridge executes immediately, so real IndexedDB can only
+    // serialize transactions it has seen, in the order it sees them. A
+    // readwrite transaction batches its operations and may not issue its
+    // batch until a later task turn (see deferWhenReady), while a readonly
+    // transaction created after it can fast-start on a microtask --
+    // without an issuance gate the read would overtake the pending write
+    // and observe stale data, and two overlapping writes could land in
+    // reverse order. Gate issuance (not completion) on every previously
+    // created transaction having issued: pipelining is preserved because
+    // the host's own transactions still serialize completion.
+    let issuanceChain = Promise.resolve();
     function key(value) {
       const result = Array.isArray(value) && value.length === 1 ? value[0] : value;
       if (typeof result !== 'string') throw new TypeError('Only string filesystem keys are supported.');
@@ -117,6 +129,9 @@
     class Transaction extends Events {
       constructor(databaseName, mode) {
         super(); this.databaseName = databaseName; this.mode = mode; this.jobs = []; this.started = false; this.error = null;
+        this.priorIssued = issuanceChain;
+        this.issued = new Promise(resolve => { this.resolveIssued = resolve; });
+        issuanceChain = this.issued;
         deferWhenReady(() => this.jobs.length > 0, () => this.run());
       }
       objectStore(name) {
@@ -132,6 +147,7 @@
       async run() {
         this.started = true;
         try {
+          await this.priorIssued;
           if (this.mode === 'readwrite') {
             const operations = this.jobs.map(job => {
               if (job.kind === 'put') return { op: 'put', path: job.data.path, bytes: job.data.bytes };
@@ -139,7 +155,9 @@
               if (job.kind === 'delete-range') return { op: 'delete-range', ...job.data };
               throw new Error('Unsupported operation in a write transaction.');
             });
-            await rpc('batch', { databaseName: this.databaseName, operations });
+            const batch = rpc('batch', { databaseName: this.databaseName, operations });
+            this.resolveIssued();
+            await batch;
             for (const job of this.jobs) job.request.success(undefined);
           } else {
             // Issue every job's RPC up front so a multi-request transaction
@@ -161,6 +179,7 @@
               promise.catch(() => {}); // Delivered in job order below; avoid unhandled-rejection noise meanwhile.
               return promise;
             });
+            this.resolveIssued();
             for (let index = 0; index < this.jobs.length; index++) {
               const job = this.jobs[index];
               const value = await started[index];
@@ -175,6 +194,7 @@
           }
           this.emit('complete');
         } catch (error) {
+          this.resolveIssued();
           this.error = error;
           for (const job of this.jobs) {
             if (job.request.readyState !== 'done') {

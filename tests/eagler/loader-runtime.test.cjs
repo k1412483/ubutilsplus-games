@@ -249,3 +249,119 @@ test('ID 5 preflight ignores forged replies and propagates host storage failure'
   vm.runInNewContext(script.replace('  initializeLoader();', '  globalThis.preflightEaglerStorage = preflightEaglerStorage;'), context);
   await assert.rejects(context.preflightEaglerStorage(), /storage unavailable/);
 });
+
+function loadWorkerRuntime() {
+  const path = require('node:path');
+  const timers = [];
+  const listeners = {};
+  const fakeSelf = {
+    addEventListener(type, cb) { listeners[type] = cb; },
+    removeEventListener() {},
+  };
+  const context = {
+    module: { exports: {} }, self: fakeSelf, performance,
+    setTimeout(fn, ms) { const t = { fn, ms }; timers.push(t); return timers.length; },
+    clearTimeout() {},
+  };
+  const root = path.join(__dirname, '..', '..');
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'eagler_id5_indexeddb_adapter.js'), 'utf8'), context);
+  // With module present the adapter UMD exports instead of setting a
+  // global; the runtime references the EaglerId5IndexedDB global.
+  context.EaglerId5IndexedDB = context.module.exports;
+  context.module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'eagler_id5_runtime.js'), 'utf8'), context);
+  context.module.exports.installWorker();
+  return {
+    fakeSelf, listeners,
+    fireTimers(ms) { for (const t of timers.splice(0)) if (t.ms === ms) t.fn(); },
+    init(ports) {
+      listeners.message({ data: { type: 'pm-id5-worker-init' }, ports, stopImmediatePropagation() {} });
+    },
+  };
+}
+
+async function waitForMessage(messages, type, label) {
+  for (let i = 0; i < 200; i++) {
+    const found = messages.find(m => m.type === type);
+    if (found) return found;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail(`timed out waiting for ${label || type}`);
+}
+
+function collect(port) {
+  const messages = [];
+  port.onmessage = e => messages.push(e.data);
+  if (typeof port.start === 'function') port.start();
+  return messages;
+}
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+test('worker buffers storage requests until the direct port is acknowledged', async () => {
+  const { fakeSelf, init } = loadWorkerRuntime();
+  const direct = new MessageChannel();
+  const relay = new MessageChannel();
+  const directIn = collect(direct.port2);
+  const relayIn = collect(relay.port2);
+  try {
+    init([direct.port1, relay.port1]);
+    await waitForMessage(directIn, 'pm-id5-port-hello');
+    await waitForMessage(relayIn, 'ready');
+    const openRequest = fakeSelf.indexedDB.open('worlds', 1);
+    await tick(); await tick();
+    // Nothing is sent before the host acknowledges the direct port.
+    assert.equal(directIn.some(m => m.type === 'request'), false);
+    assert.equal(relayIn.some(m => m.type === 'request'), false);
+    direct.port2.postMessage({ type: 'pm-id5-port-ready' });
+    const request = await waitForMessage(directIn, 'request');
+    assert.equal(request.op, 'open-schema');
+    assert.equal(relayIn.some(m => m.type === 'request'), false);
+    direct.port2.postMessage({ type: 'response', id: request.id, ok: true, result: { created: false } });
+    for (let i = 0; i < 200 && openRequest.readyState !== 'done'; i++) await tick();
+    assert.equal(openRequest.readyState, 'done');
+    assert.equal(typeof openRequest.result.transaction, 'function');
+  } finally {
+    direct.port1.close(); direct.port2.close(); relay.port1.close(); relay.port2.close();
+  }
+});
+
+test('worker falls back to the relay port when the direct port is never acknowledged', async () => {
+  const { fakeSelf, init, fireTimers } = loadWorkerRuntime();
+  const direct = new MessageChannel();
+  const relay = new MessageChannel();
+  const directIn = collect(direct.port2);
+  const relayIn = collect(relay.port2);
+  try {
+    init([direct.port1, relay.port1]);
+    await waitForMessage(directIn, 'pm-id5-port-hello');
+    const openRequest = fakeSelf.indexedDB.open('worlds', 1);
+    await tick(); await tick();
+    assert.equal(relayIn.some(m => m.type === 'request'), false);
+    fireTimers(2500);
+    const request = await waitForMessage(relayIn, 'request');
+    assert.equal(request.op, 'open-schema');
+    relay.port2.postMessage({ type: 'response', id: request.id, ok: true, result: { created: false } });
+    for (let i = 0; i < 200 && openRequest.readyState !== 'done'; i++) await tick();
+    assert.equal(openRequest.readyState, 'done');
+  } finally {
+    direct.port1.close(); direct.port2.close(); relay.port1.close(); relay.port2.close();
+  }
+});
+
+test('worker with a single legacy port uses it immediately', async () => {
+  const { fakeSelf, init } = loadWorkerRuntime();
+  const solo = new MessageChannel();
+  const soloIn = collect(solo.port2);
+  try {
+    init([solo.port1]);
+    await waitForMessage(soloIn, 'ready');
+    const openRequest = fakeSelf.indexedDB.open('worlds', 1);
+    const request = await waitForMessage(soloIn, 'request');
+    assert.equal(request.op, 'open-schema');
+    solo.port2.postMessage({ type: 'response', id: request.id, ok: true, result: { created: false } });
+    for (let i = 0; i < 200 && openRequest.readyState !== 'done'; i++) await tick();
+    assert.equal(openRequest.readyState, 'done');
+  } finally {
+    solo.port1.close(); solo.port2.close();
+  }
+});

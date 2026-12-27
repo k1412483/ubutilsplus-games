@@ -1724,6 +1724,18 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     if (!session || !data || typeof data !== 'object') return;
     if (event.source === gameFrame.contentWindow && data.secret === session.secret) {
       if (data.type === 'pm-id5-fatal') { stopEaglerStorage(String(data.message || 'Client storage error.')); return; }
+      if (data.type === 'pm-id5-worker-port' && event.ports && event.ports[0]) {
+        // Hand the server worker's direct storage port to the host bridge
+        // so routine server storage no longer round-trips through this
+        // frame -- or the game frame's renderer thread. Registration is
+        // one-time; the worker falls back to the relay if the host does
+        // not acknowledge the port.
+        try {
+          window.parent.postMessage({ protocol: 'pm-eagler-storage-v1', namespace: 'eaglercraft-26.2-0.5',
+            channel: session.channel, type: 'worker-port' }, '*', [event.ports[0]]);
+        } catch (_) { /* The worker falls back to the frame relay. */ }
+        return;
+      }
       if (data.type !== 'pm-id5-request' || !Number.isSafeInteger(data.id) || data.id <= session.lastGameId ||
           !EAGLER_OPERATIONS.has(data.op) || !data.payload || typeof data.payload !== 'object' || Array.isArray(data.payload)) return;
       session.lastGameId = data.id;

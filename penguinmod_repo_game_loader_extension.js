@@ -49,6 +49,15 @@
     if (!hostWindow || !indexedDB || !IDBKeyRange) throw new Error('Persistent IndexedDB storage is unavailable.');
     let active = null;
     let dbPromise = null;
+    // Direct MessagePorts from the integrated-server worker, registered
+    // by the loader frame. Serving storage over a port keeps the game
+    // frame's renderer thread out of the server's storage path; the
+    // window relay remains as the fallback for older loaders/workers.
+    const directPorts = new Set();
+    function closeDirectPorts() {
+      for (const port of directPorts) { try { port.close(); } catch (_) {} }
+      directPorts.clear();
+    }
 
     function openDB() {
       if (dbPromise) return dbPromise;
@@ -256,11 +265,60 @@
       throw new Error('Unsupported persistent storage operation.');
     }
 
+    function servePort(port, session) {
+      let lastId = 0;
+      port.onmessage = event => {
+        const message = event.data;
+        if (!message || typeof message !== 'object') return;
+        if (message.type === 'pm-id5-port-hello') {
+          try { port.postMessage({ type: 'pm-id5-port-ready' }); } catch (_) {}
+          return;
+        }
+        if (message.type !== 'request' || !Number.isSafeInteger(message.id) || message.id <= lastId ||
+            !message.payload || typeof message.payload !== 'object' || Array.isArray(message.payload)) return;
+        lastId = message.id;
+        const reply = (ok, value) => {
+          if (active !== session) return;
+          const response = { type: 'response', id: message.id, ok };
+          if (ok) response.result = value;
+          else response.error = value && value.message ? value.message : String(value);
+          try {
+            port.postMessage(response, ok && value instanceof ArrayBuffer ? [value] : []);
+          } catch (error) {
+            try {
+              if (typeof session.onError === 'function') session.onError(error);
+              else console.error('Eaglercraft storage reply could not be delivered:', error);
+            } catch (callbackError) {
+              console.error('Eaglercraft storage error callback failed:', callbackError);
+            }
+          }
+        };
+        if (active !== session) {
+          reply(false, new Error('The launcher session has ended.'));
+          return;
+        }
+        execute({ ...message.payload, op: message.op }).then(result => reply(true, result), error => reply(false, error));
+      };
+      port.onmessageerror = () => closeDirectPort(port);
+      try { if (typeof port.start === 'function') port.start(); } catch (_) {}
+    }
+    function closeDirectPort(port) {
+      directPorts.delete(port);
+      try { port.close(); } catch (_) {}
+    }
+
     function onMessage(event) {
       const session = active;
       const message = event.data;
       if (!session || event.source !== session.source || !message || message.protocol !== PROTOCOL ||
           message.namespace !== NAMESPACE) return;
+      if (message.type === 'worker-port' && message.channel === session.channel &&
+          event.ports && event.ports[0]) {
+        const port = event.ports[0];
+        directPorts.add(port);
+        servePort(port, session);
+        return;
+      }
       if (message.type === 'ready') {
         try {
           session.source.postMessage({ protocol: PROTOCOL, type: 'connect', channel: session.channel,
@@ -314,10 +372,11 @@
       setActiveFrame(source, channel, onError) {
         if (!source || typeof source.postMessage !== 'function' || typeof channel !== 'string' || channel.length < 16)
           throw new Error('A launcher window and an unpredictable channel are required.');
+        closeDirectPorts();
         active = { source, channel, onError, lastId: 0 };
       },
-      clearActiveFrame() { active = null; },
-      dispose() { active = null; hostWindow.removeEventListener('message', onMessage); }
+      clearActiveFrame() { closeDirectPorts(); active = null; },
+      dispose() { closeDirectPorts(); active = null; hostWindow.removeEventListener('message', onMessage); }
     };
   }
   return { createHostBridge, NAMESPACE, DATABASE, PROTOCOL };

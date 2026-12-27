@@ -232,6 +232,76 @@ test('transactions accept requests queued from a following microtask', async () 
   assert.equal(new TextDecoder().decode(value.data), 'worlds/a/chunk.dat');
 });
 
+test('later transactions issue RPCs only after earlier writes issue theirs', async () => {
+  // Stateful mock host: a batch applies its puts when the RPC is called,
+  // a get observes the map at call time. Real IndexedDB serializes
+  // transactions in creation order; the adapter must preserve that order
+  // at issuance even though the write transaction's batch waits for a
+  // task turn while the later read fast-starts on a microtask. A fake
+  // MessageChannel whose delivery is held back until flushed reproduces
+  // the browser's task-turn timing; Node's own MessageChannel can
+  // deliver before the read's microtasks run, hiding the race.
+  const pendingTurns = [];
+  class FakePort {
+    constructor() { this.onmessage = null; this.peer = null; }
+    postMessage() { pendingTurns.push(() => { if (this.peer.onmessage) this.peer.onmessage({ data: 0 }); }); }
+  }
+  class FakeMessageChannel {
+    constructor() { this.port1 = new FakePort(); this.port2 = new FakePort(); this.port1.peer = this.port2; this.port2.peer = this.port1; }
+  }
+  const flushTurns = () => { while (pendingTurns.length) pendingTurns.shift()(); };
+  const drain = async () => { await new Promise(resolve => setTimeout(resolve, 0)); await new Promise(resolve => setTimeout(resolve, 0)); };
+  const store = new Map([['worlds/a/chunk.dat', new TextEncoder().encode('stale chunk').buffer]]);
+  const order = [];
+  const adapter = createAdapter({ rpc: async (op, payload) => {
+    if (op === 'open-schema') return { created: false };
+    if (op === 'batch') {
+      order.push('batch');
+      for (const operation of payload.operations) {
+        if (operation.op === 'put') store.set(operation.path, operation.bytes);
+      }
+      return undefined;
+    }
+    if (op === 'get') {
+      order.push('get');
+      return store.get(payload.path);
+    }
+    throw new Error(`Unexpected operation ${op}`);
+  } });
+  const realMessageChannel = globalThis.MessageChannel;
+  globalThis.MessageChannel = FakeMessageChannel;
+  try {
+    const db = await open(adapter, 'worlds');
+    // Create the write transaction first but add its request only after
+    // the adapter's microtask fast-start check has passed, forcing its
+    // batch to wait for a task turn -- the window in which a later read
+    // used to overtake it on a microtask. The held-back task turn is the
+    // fake MessageChannel delivery, flushed only at the checkpoint below.
+    const writeTx = db.transaction('filesystem', 'readwrite');
+    const writeStore = writeTx.objectStore('filesystem');
+    // Wait until the write transaction's fast-start check has passed
+    // (its fallback task turn is queued but held by the fake channel).
+    while (!pendingTurns.length) await Promise.resolve();
+    const readTx = db.transaction('filesystem');
+    const readValue = result(readTx.objectStore('filesystem').get(['worlds/a/chunk.dat']));
+    writeStore.put({ path: ['worlds/a/chunk.dat'], data: new TextEncoder().encode('fresh chunk').buffer });
+    await drain();
+    // The read's microtask fast start has run, but its RPC must still be
+    // gated behind the earlier write's not-yet-issued batch.
+    assert.deepEqual(order, []);
+    const writeDone = commit(writeTx);
+    const readDone = commit(readTx);
+    flushTurns();
+    await writeDone;
+    await readDone;
+    const value = await readValue;
+    assert.deepEqual(order, ['batch', 'get']);
+    assert.equal(new TextDecoder().decode(value.data), 'fresh chunk');
+  } finally {
+    globalThis.MessageChannel = realMessageChannel;
+  }
+});
+
 test('large cursors deliver every entry in order across yield batches', async () => {
   const paths = Array.from({ length: 600 }, (_, index) => `worlds/a/chunk/${String(index).padStart(4, '0')}`);
   const adapter = createAdapter({ rpc: async op => {
