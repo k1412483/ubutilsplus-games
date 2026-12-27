@@ -13,7 +13,7 @@ const root = require('node:path').resolve(__dirname, '..', '..');
   try {
     browser = await chromium.launch({ executablePath: process.env.EAGLER_CHROMIUM, headless: true, args: ['--no-sandbox'] });
     const page = await browser.newPage();
-    // Simulate a capable device to exercise the opt-in mesh worker setting.
+    // Simulate a capable device to prove hardware hints no longer force a mesh worker count.
     await page.addInitScript(() => {
       Object.defineProperty(navigator, 'hardwareConcurrency', { configurable: true, value: 8 });
       Object.defineProperty(navigator, 'deviceMemory', { configurable: true, value: 8 });
@@ -59,7 +59,7 @@ const root = require('node:path').resolve(__dirname, '..', '..');
     assert.match(await inner.getAttribute('sandbox'), /allow-pointer-lock/);
     assert.doesNotMatch(await inner.getAttribute('sandbox'), /allow-same-origin/);
     const game = page.frameLocator('iframe[name^="penguinmod-game:5"]').frameLocator('#game');
-    assert.equal(await game.locator('#lock').evaluate(() => window.eaglercraftXOpts.meshWorkerCount), 2);
+    assert.equal(await game.locator('#lock').evaluate(() => window.eaglercraftXOpts.meshWorkerCount), -1);
     await game.locator('#lock').click();
     await game.locator('#lock').evaluate(async element => {
       for (let i = 0; i < 50 && document.pointerLockElement !== element; i++)
@@ -85,6 +85,6 @@ const root = require('node:path').resolve(__dirname, '..', '..');
     assert.equal(await start(), 'restored');
     // The repository's existing Cloudflare detection snippet probes its opaque parent.
     assert.deepEqual(failures.filter(message => !/Blocked a frame with origin.*accessing a cross-origin frame/.test(message)), []);
-    console.log('Extension fixture verified nested pointer lock, mesh options, and preference restore across remounts.');
+    console.log('Extension fixture verified nested pointer lock, adaptive mesh options, and preference restore across remounts.');
   } finally { if (browser) await browser.close(); server.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

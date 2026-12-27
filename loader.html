@@ -1658,11 +1658,40 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
 
   const EAGLER_OPERATIONS = new Set(['open', 'open-schema', 'commit-schema', 'get', 'put', 'count', 'list', 'delete', 'delete-range', 'batch', 'pref-put', 'pref-delete', 'pref-clear']);
 
+  // A plain setTimeout fires immediately when a slept machine wakes, even
+  // though the relayed request has had almost no active time and may be
+  // answered moments later -- which used to stop the game as a false
+  // storage-host timeout. Discount wall-clock time that advanced far
+  // beyond the monotonic clock (system suspend); keep waiting on active time.
+  function eaglerSleepAwareTimeout(delay, callback) {
+    const wallStart = Date.now();
+    const monoStart = typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now() : wallStart;
+    let timer = null;
+    let cancelled = false;
+    function fire() {
+      if (cancelled) return;
+      const monoElapsed = (typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now() : Date.now()) - monoStart;
+      const suspended = (Date.now() - wallStart) - monoElapsed;
+      if (suspended > 1000 && monoElapsed < delay) {
+        timer = setTimeout(fire, delay - monoElapsed);
+        return;
+      }
+      callback();
+    }
+    timer = setTimeout(fire, delay);
+    return function cancel() {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }
+
   function stopEaglerStorage(message) {
     const session = activeEaglerSession;
     if (!session) return;
     activeEaglerSession = null;
-    for (const pending of session.pending.values()) clearTimeout(pending.timer);
+    for (const pending of session.pending.values()) pending.cancel();
     session.pending.clear();
     eaglerStorageFailure = `Eaglercraft persistent storage failed. The game was stopped to protect your worlds.\n${message}`;
     if (activeController) activeController.abort();
@@ -1699,8 +1728,8 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
           !EAGLER_OPERATIONS.has(data.op) || !data.payload || typeof data.payload !== 'object' || Array.isArray(data.payload)) return;
       session.lastGameId = data.id;
       const hostId = ++session.nextHostId;
-      const timer = setTimeout(() => stopEaglerStorage('The storage host did not acknowledge a request.'), 45000);
-      session.pending.set(hostId, { gameId: data.id, timer });
+      const cancel = eaglerSleepAwareTimeout(45000, () => stopEaglerStorage('The storage host did not acknowledge a request.'));
+      session.pending.set(hostId, { gameId: data.id, cancel });
       const buffers = [];
       if (data.payload.bytes instanceof ArrayBuffer) buffers.push(data.payload.bytes);
       for (const item of Array.isArray(data.payload.operations) ? data.payload.operations : []) {
@@ -1715,7 +1744,7 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
         Number.isSafeInteger(data.id) && typeof data.ok === 'boolean') {
       const pending = session.pending.get(data.id);
       if (!pending) return;
-      session.pending.delete(data.id); clearTimeout(pending.timer);
+      session.pending.delete(data.id); pending.cancel();
       if (!data.ok) { stopEaglerStorage(String(data.error || 'Storage request failed.')); return; }
       try {
         gameFrame.contentWindow.postMessage({ type: 'pm-id5-response', secret: session.secret, id: pending.gameId,
@@ -1796,7 +1825,7 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
       document.title = `${game.name} — Game`;
     } catch (error) {
       if (gameId === '5' && activeEaglerSession) {
-        for (const pending of activeEaglerSession.pending.values()) clearTimeout(pending.timer);
+        for (const pending of activeEaglerSession.pending.values()) pending.cancel();
         activeEaglerSession = null;
       }
       if (gameId === '5' && eaglerStorageFailure) { fail(eaglerStorageFailure); return; }
@@ -1846,7 +1875,7 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     if (activeZipSession && activeZipSession.timer) clearTimeout(activeZipSession.timer);
     activeZipSession = null;
     if (activeEaglerSession) {
-      for (const pending of activeEaglerSession.pending.values()) clearTimeout(pending.timer);
+      for (const pending of activeEaglerSession.pending.values()) pending.cancel();
       activeEaglerSession = null;
     }
     if (activeBlobURL) {

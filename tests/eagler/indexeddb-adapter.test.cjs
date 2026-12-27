@@ -161,6 +161,29 @@ test('multiple large cursors advance asynchronously and preserve order', async (
   assert.deepEqual(await reverse, [...paths].reverse());
 });
 
+test('read-only transactions issue their RPCs concurrently and deliver in order', async () => {
+  let outstanding = 0;
+  let maxOutstanding = 0;
+  const adapter = createAdapter({ rpc: async (op, payload) => {
+    if (op === 'open-schema') return { created: false };
+    if (op !== 'get') throw new Error(`Unexpected operation ${op}`);
+    outstanding++;
+    maxOutstanding = Math.max(maxOutstanding, outstanding);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    outstanding--;
+    return new TextEncoder().encode(payload.path).buffer;
+  } });
+  const db = await open(adapter, 'worlds');
+  const tx = db.transaction('filesystem');
+  const store = tx.objectStore('filesystem');
+  const paths = ['worlds/a/1.dat', 'worlds/a/2.dat', 'worlds/a/3.dat'];
+  const requests = paths.map(path => result(store.get([path])));
+  await commit(tx);
+  const values = await Promise.all(requests);
+  assert.deepEqual(values.map(value => new TextDecoder().decode(value.data)), paths);
+  assert.equal(maxOutstanding, 3, 'gets were issued one round trip at a time');
+});
+
 test('cursor scheduling falls back to timers when MessageChannel is unavailable', async () => {
   const vm = require('node:vm');
   const fs = require('node:fs');

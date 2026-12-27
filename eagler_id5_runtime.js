@@ -7,6 +7,34 @@
 })(globalThis, function () {
   'use strict';
   const TIMEOUT = 30000;
+  // A plain setTimeout fires immediately when a slept machine wakes, even
+  // though the request has had almost no active time and may complete
+  // moments later -- which used to fail the whole session as a false
+  // storage timeout. Discount wall-clock time that advanced far beyond
+  // the monotonic clock (system suspend) and keep waiting on active time.
+  function sleepAwareTimeout(delay, callback) {
+    const wallStart = Date.now();
+    const monoStart = typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now() : wallStart;
+    let timer = null;
+    let cancelled = false;
+    function fire() {
+      if (cancelled) return;
+      const monoElapsed = (typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now() : Date.now()) - monoStart;
+      const suspended = (Date.now() - wallStart) - monoElapsed;
+      if (suspended > 1000 && monoElapsed < delay) {
+        timer = setTimeout(fire, delay - monoElapsed);
+        return;
+      }
+      callback();
+    }
+    timer = setTimeout(fire, delay);
+    return function cancel() {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }
   function transfers(payload) {
     const buffers = [];
     if (payload && payload.bytes instanceof ArrayBuffer) buffers.push(payload.bytes);
@@ -22,22 +50,22 @@
       call(op, payload) {
         return new Promise((resolve, reject) => {
           const id = ++nextId;
-          const timer = setTimeout(() => {
+          const cancelTimer = sleepAwareTimeout(TIMEOUT, () => {
             if (!pending.has(id)) return;
             pending.delete(id);
             const error = new Error('Persistent storage request timed out.');
             reject(error); fail(error);
-          }, TIMEOUT);
-          pending.set(id, { resolve, reject, timer });
+          });
+          pending.set(id, { resolve, reject, timer: cancelTimer });
           try { send({ id, op, payload: payload || {} }, transfers(payload)); }
-          catch (error) { clearTimeout(timer); pending.delete(id); reject(error); fail(error); }
+          catch (error) { cancelTimer(); pending.delete(id); reject(error); fail(error); }
         });
       },
       receive(data) {
         if (!data || !Number.isSafeInteger(data.id) || typeof data.ok !== 'boolean') return;
         const item = pending.get(data.id);
         if (!item) return;
-        pending.delete(data.id); clearTimeout(item.timer);
+        pending.delete(data.id); item.timer();
         if (data.ok) item.resolve(data.result);
         else { const error = new Error(String(data.error || 'Persistent storage failed.')); item.reject(error); fail(error); }
       },
@@ -67,28 +95,15 @@
       }
     });
   }
-  // The bundled game supports a positive meshWorkerCount override. Its
-  // adaptive default starts with one worker; on clearly capable devices,
-  // prewarm two to let chunk meshes be built in parallel sooner. Unknown or
-  // smaller devices retain the game's own adaptive resource safeguards.
-  function installMeshOptimization(target, hardware) {
-    const cores = Number(hardware && hardware.hardwareConcurrency);
-    const memory = Number(hardware && hardware.deviceMemory);
-    if (!Number.isFinite(cores) || cores < 8 || !Number.isFinite(memory) || memory < 8 ||
-        Object.prototype.hasOwnProperty.call(target, 'eaglercraftXOpts')) return false;
-    try {
-      Object.defineProperty(target, 'eaglercraftXOpts', {
-        configurable: true, enumerable: true,
-        set(options) {
-          try {
-            if (options && options.meshWorkers === true && options.meshWorkerCount === -1) options.meshWorkerCount = 2;
-          } catch (_) { /* Frozen or unusual options retain their existing value. */ }
-          Object.defineProperty(target, 'eaglercraftXOpts', { configurable: true, enumerable: true, writable: true, value: options });
-        }
-      });
-      return true;
-    } catch (_) { return false; }
-  }
+  // Deliberately no meshWorkerCount override: the game ships an adaptive
+  // mesh pool (meshWorkerCount: -1) that starts with one worker, trials a
+  // second only under sustained queue saturation, and rolls it back if
+  // frame times worsen. Forcing two workers from a static hardware sniff
+  // (logical core count and the coarse, Chrome-only deviceMemory bucket)
+  // bypassed that measured safeguard and left a second mesh worker
+  // competing with the integrated-server worker and the renderer on
+  // machines whose headline specs overstated their available headroom.
+  // The adaptive default reaches the right count on its own measurements.
   function installWorker() {
     self.addEventListener('message', function init(event) {
       if (!event.data || event.data.type !== 'pm-id5-worker-init' || !event.ports || !event.ports[0]) return;
@@ -125,7 +140,6 @@
     });
     addEventListener('beforeunload', event => { if (calls.size()) { event.preventDefault(); event.returnValue = ''; } });
     try {
-      installMeshOptimization(window, window.navigator);
       Object.defineProperty(window, 'indexedDB', {
         configurable: true, value: EaglerId5IndexedDB.createAdapter({ rpc: (op, data) => calls.call(op, data), onFatal: fatal })
       });
@@ -175,5 +189,5 @@
       });
     } catch (error) { fatal(error); throw error; }
   }
-  return { installGame, installWorker, installMeshOptimization, storage };
+  return { installGame, installWorker, sleepAwareTimeout, storage };
 });
