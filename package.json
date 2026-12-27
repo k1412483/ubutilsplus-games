@@ -1,4 +1,11 @@
 {
+  "scripts": {
+    "test": "node --test",
+    "test:eagler": "node --test tests/eagler/indexeddb-adapter.test.cjs tests/eagler/loader-runtime.test.cjs tests/eagler/storage-bridge.test.cjs",
+    "probe:eagler:browser": "node scripts/eagler/test_eagler_browser_probe.cjs",
+    "probe:eagler:extension": "node scripts/eagler/test_eagler_extension_probe.cjs",
+    "probe:eagler:game": "node scripts/eagler/test_eagler_actual_game_probe.cjs"
+  },
   "devDependencies": {
     "fake-indexeddb": "^6.2.4"
   }

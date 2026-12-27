@@ -9,7 +9,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
 
-const root = __dirname;
+const root = require('node:path').resolve(__dirname, '..', '..');
 const executablePath = process.env.EAGLER_CHROMIUM;
 if (!executablePath) throw new Error('Set EAGLER_CHROMIUM to a Chromium executable.');
 

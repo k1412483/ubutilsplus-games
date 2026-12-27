@@ -1,10 +1,10 @@
 'use strict';
-// Unit tests for an experimental adapter. It is not installed in the game.
+// Unit tests for the ID 5 IndexedDB adapter against a mock host.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { IDBFactory, IDBKeyRange } = require('fake-indexeddb');
-const { createHostBridge, NAMESPACE, PROTOCOL } = require('./penguinmod_repo_game_loader.js');
-const { createAdapter } = require('./eagler_id5_indexeddb_adapter.js');
+const { createHostBridge, NAMESPACE, PROTOCOL } = require('../../penguinmod_repo_game_loader.js');
+const { createAdapter } = require('../../eagler_id5_indexeddb_adapter.js');
 
 function setup() {
   let listener;
@@ -127,4 +127,59 @@ test('failed upgrade is not recorded as a completed schema', async () => {
     await open(h.adapter, 'worlds');
     assert.equal((await h.rpc('open-schema', { databaseName: 'worlds' })).created, false);
   } finally { h.host.dispose(); }
+});
+
+test('multiple large cursors advance asynchronously and preserve order', async () => {
+  const paths = Array.from({ length: 512 }, (_, index) => `worlds/a/${String(index).padStart(4, '0')}`);
+  const adapter = createAdapter({ rpc: async (op, payload) => {
+    if (op === 'open-schema') return { created: false };
+    if (op === 'list') return payload.direction === 'prev' ? [...paths].reverse() : [...paths];
+    throw new Error(`Unexpected operation ${op}`);
+  } });
+  const db = await open(adapter, 'worlds');
+  let returned = false;
+  async function read(direction) {
+    const tx = db.transaction('filesystem');
+    const found = [];
+    let terminated = false;
+    const request = tx.objectStore('filesystem').openCursor(null, direction);
+    request.addEventListener('success', () => {
+      assert.equal(returned, true);
+      const cursor = request.result;
+      if (!cursor) { terminated = true; return; }
+      found.push(cursor.key[0]);
+      cursor.continue();
+    });
+    await commit(tx);
+    assert.equal(terminated, true);
+    return found;
+  }
+  const forward = read('next');
+  const reverse = read('prev');
+  returned = true;
+  assert.deepEqual(await forward, paths);
+  assert.deepEqual(await reverse, [...paths].reverse());
+});
+
+test('cursor scheduling falls back to timers when MessageChannel is unavailable', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const source = fs.readFileSync(path.join(__dirname, '..', '..', 'eagler_id5_indexeddb_adapter.js'), 'utf8');
+  const context = { module: { exports: {} }, setTimeout, MessageChannel: undefined };
+  vm.runInNewContext(source, context);
+  const adapter = context.module.exports.createAdapter({ rpc: async op => {
+    if (op === 'open-schema') return { created: false };
+    if (op === 'list') return ['a', 'b', 'c'];
+    throw new Error(`Unexpected operation ${op}`);
+  } });
+  const db = await open(adapter, 'worlds');
+  const tx = db.transaction('filesystem');
+  const values = [];
+  const req = tx.objectStore('filesystem').openCursor();
+  req.addEventListener('success', () => {
+    if (req.result) { values.push(req.result.key[0]); req.result.continue(); }
+  });
+  await commit(tx);
+  assert.deepEqual(values, ['a', 'b', 'c']);
 });
