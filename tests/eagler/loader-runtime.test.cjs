@@ -107,32 +107,61 @@ test('ID 5 preflights, injects runtime and relays binary data through the regist
   } finally { host.dispose(); }
 });
 
-test('mesh worker optimization is bounded by hardware and respects game options', () => {
-  const { installMeshOptimization } = require('../../eagler_id5_runtime.js');
-  const capable = { hardwareConcurrency: 8, deviceMemory: 8 };
-  for (const hardware of [{ hardwareConcurrency: 4, deviceMemory: 8 },
-    { hardwareConcurrency: 16, deviceMemory: 4 }, { hardwareConcurrency: 16 }]) {
-    const target = {};
-    assert.equal(installMeshOptimization(target, hardware), false);
-    target.eaglercraftXOpts = { meshWorkers: true, meshWorkerCount: -1 };
-    assert.equal(target.eaglercraftXOpts.meshWorkerCount, -1);
+test('runtime leaves the game mesh worker count to its adaptive pool', () => {
+  // The game trials mesh workers against measured frame times and rolls
+  // back losers; forcing a static count from hardware hints bypassed that
+  // safeguard. The runtime must not install a meshWorkerCount override.
+  const runtime = require('../../eagler_id5_runtime.js');
+  assert.equal(runtime.installMeshOptimization, undefined);
+  const source = fs.readFileSync(require('node:path').join(__dirname, '..', '..', 'eagler_id5_runtime.js'), 'utf8');
+  assert.doesNotMatch(source, /meshWorkerCount\s*=\s*2/);
+  assert.doesNotMatch(source, /installMeshOptimization\(/);
+});
+
+test('sleep-aware timeout discounts suspended time but still fires on active time', async () => {
+  const { sleepAwareTimeout } = require('../../eagler_id5_runtime.js');
+  assert.equal(typeof sleepAwareTimeout, 'function');
+
+  // Cancellation prevents the callback entirely.
+  let cancelledFired = false;
+  const cancel = sleepAwareTimeout(30, () => { cancelledFired = true; });
+  cancel();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(cancelledFired, false);
+
+  // Simulate a suspend: the wall clock jumps far ahead of the monotonic
+  // clock before the deadline, so the deadline must be rescheduled for
+  // the remaining *active* time instead of firing at once on wake.
+  const realPerformance = globalThis.performance;
+  const realDateNow = Date.now;
+  let fakeMono = 0;
+  let fakeWall = 1000000;
+  let fired = false;
+  try {
+    Object.defineProperty(globalThis, 'performance', { configurable: true, value: { now: () => fakeMono } });
+    Date.now = () => fakeWall;
+    const done = new Promise(resolve => {
+      sleepAwareTimeout(120, () => { fired = true; resolve(); });
+    });
+    // 30ms of active time passes, then the machine "sleeps" (wall jumps).
+    await new Promise(resolve => setTimeout(resolve, 40));
+    fakeMono = 30;
+    fakeWall += 60000;
+    // First real timer fire (~120ms) must see suspended time and reschedule.
+    await new Promise(resolve => setTimeout(resolve, 110));
+    assert.equal(fired, false, 'timeout fired despite the machine having been suspended');
+    // Remaining active time elapses: now it may fire.
+    fakeMono = 500;
+    fakeWall += 470;
+    await Promise.race([
+      done,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('sleep-aware timeout never fired')), 1000))
+    ]);
+    assert.equal(fired, true);
+  } finally {
+    Object.defineProperty(globalThis, 'performance', { configurable: true, get: () => realPerformance });
+    Date.now = realDateNow;
   }
-  const target = {};
-  assert.equal(installMeshOptimization(target, capable), true);
-  target.eaglercraftXOpts = { meshWorkers: true, meshWorkerCount: -1 };
-  assert.equal(target.eaglercraftXOpts.meshWorkerCount, 2);
-  assert.equal(Object.getOwnPropertyDescriptor(target, 'eaglercraftXOpts').writable, true);
-  for (const options of [{ meshWorkers: false, meshWorkerCount: -1 },
-    { meshWorkers: true, meshWorkerCount: 4 }]) {
-    const other = {};
-    installMeshOptimization(other, capable);
-    other.eaglercraftXOpts = options;
-    assert.strictEqual(other.eaglercraftXOpts, options);
-    assert.notEqual(other.eaglercraftXOpts.meshWorkerCount, 2);
-  }
-  const existing = { eaglercraftXOpts: { meshWorkerCount: 1 } };
-  assert.equal(installMeshOptimization(existing, capable), false);
-  assert.equal(existing.eaglercraftXOpts.meshWorkerCount, 1);
 });
 
 test('preference storage supports the Storage API and forwards writes', () => {

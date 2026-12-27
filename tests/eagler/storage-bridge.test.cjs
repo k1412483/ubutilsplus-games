@@ -273,6 +273,121 @@ test('batch prefix deletion and exact deletion commit atomically without deletin
   h.bridge.dispose();
 });
 
+test('a large directory scan does not block later chunk reads', async () => {
+  // A controllable stub IndexedDB: its list transaction can be held open
+  // indefinitely, so if the host serialized operations behind it (the old
+  // single promise queue), the chunk read below could not complete until
+  // the scan was released. Real IndexedDB schedules overlapping scopes
+  // itself; the host must not re-serialize them.
+  const files = new Map();
+  for (const [path, byte] of [['worlds/w/region/c.1.dat', 1], ['worlds/w/region/c.2.dat', 2],
+    ['worlds/w/region/c.42.dat', 42], ['worlds/w/level.dat', 7], ['worlds/other/level.dat', 9]])
+    files.set(path, new Uint8Array([byte]).buffer);
+  let gateList = false;
+  let listEntered = false;
+  let releaseList = null;
+  function succeed(request, result, tx) {
+    request.result = result;
+    queueMicrotask(() => {
+      if (request.onsuccess) request.onsuccess();
+      queueMicrotask(() => { if (tx.oncomplete) tx.oncomplete(); });
+    });
+  }
+  function makeStore(tx) {
+    return {
+      put() {},
+      delete() {},
+      get(key) {
+        const request = {};
+        const value = files.get(key[2]);
+        succeed(request, value === undefined ? undefined : { path: key[2], bytes: value }, tx);
+        return request;
+      },
+      count(range) {
+        const request = {};
+        succeed(request, stubKeys(range).length, tx);
+        return request;
+      },
+      getAllKeys(range) {
+        const request = {};
+        if (gateList) {
+          listEntered = true;
+          releaseList = () => succeed(request, stubKeys(range), tx);
+        } else {
+          succeed(request, stubKeys(range), tx);
+        }
+        return request;
+      },
+      openCursor() { throw new Error('stub has no cursor'); }
+    };
+  }
+  function stubKeys(range) {
+    const lower = range && Array.isArray(range.lower) && typeof range.lower[2] === 'string' ? range.lower[2] : null;
+    const upper = range && Array.isArray(range.upper) && typeof range.upper[2] === 'string' ? range.upper[2] : null;
+    return [...files.keys()]
+      .filter(path => (lower === null || path >= lower) && (upper === null || path <= upper))
+      .sort()
+      .map(path => [NAMESPACE, 'worlds', path]);
+  }
+  const stubDb = {
+    objectStoreNames: { contains: () => true },
+    createObjectStore() { return {}; },
+    transaction() {
+      const tx = { objectStore: () => makeStore(tx) };
+      return tx;
+    }
+  };
+  const stubIndexedDB = {
+    open() {
+      const request = { result: stubDb };
+      queueMicrotask(() => { if (request.onsuccess) request.onsuccess(); });
+      return request;
+    }
+  };
+
+  let listener;
+  let nextId = 0;
+  const pending = new Map();
+  const hostWindow = {
+    addEventListener(type, cb) { assert.equal(type, 'message'); listener = cb; },
+    removeEventListener() { listener = null; }
+  };
+  const frame = { postMessage(data) {
+    const resolve = pending.get(data.id);
+    if (resolve) { pending.delete(data.id); resolve(data); }
+  }};
+  const bridge = createHostBridge({ hostWindow, indexedDB: stubIndexedDB, IDBKeyRange });
+  const channel = 'a-secure-random-channel-is-required';
+  bridge.setActiveFrame(frame, channel);
+  function send(op, args = {}) {
+    const id = ++nextId;
+    return new Promise(resolve => {
+      pending.set(id, resolve);
+      listener({ source: frame, data: { type: 'request', protocol: PROTOCOL, channel, namespace: NAMESPACE, id, op, ...args } });
+    });
+  }
+  try {
+    // Directory-filtered count keeps its filtered-scan semantics.
+    assert.equal(ok(await send('count', { databaseName: 'worlds', directory: 'worlds/w/region' })), 3);
+    assert.equal(ok(await send('count', { databaseName: 'worlds', directory: 'worlds/absent' })), 0);
+
+    gateList = true;
+    const listPromise = send('list', { databaseName: 'worlds', lower: 'worlds/w/region/', upper: 'worlds/w/region/\uffff' });
+    for (let i = 0; i < 200 && !listEntered; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(listEntered, true, 'list never reached storage');
+    const getPromise = send('get', { databaseName: 'worlds', path: 'worlds/w/region/c.42.dat' });
+    const getResponse = await Promise.race([
+      getPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('chunk read blocked behind directory scan')), 2000))
+    ]);
+    assert.deepEqual([...new Uint8Array(ok(getResponse))], [42]);
+    releaseList();
+    gateList = false;
+    assert.deepEqual(ok(await listPromise),
+      ['worlds/w/region/c.1.dat', 'worlds/w/region/c.2.dat', 'worlds/w/region/c.42.dat']);
+  } finally { bridge.dispose(); }
+});
+
 test('schema metadata upgrade preserves existing version-one files and preferences', async () => {
   const factory = new IDBFactory();
   const legacy = await new Promise((resolve, reject) => {

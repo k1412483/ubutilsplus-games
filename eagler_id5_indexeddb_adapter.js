@@ -12,10 +12,15 @@
 
   function createAdapter({ rpc, onFatal = () => {} }) {
     if (typeof rpc !== 'function') throw new TypeError('A persistent storage RPC is required.');
-    const defer = fn => setTimeout(fn, 0);
     // Cursor callbacks need separate tasks, but a chain of timers is clamped
     // by browsers to several milliseconds per entry. MessageChannel keeps
     // callbacks asynchronous without that per-file delay when listing worlds.
+    // Transaction/open startup uses the same turn instead of setTimeout(0):
+    // nested timers can be clamped to >=4ms each (and throttled in hidden
+    // tabs), which taxed every single-file filesystem operation, while
+    // message turns are neither clamped nor timer-throttled. The fallback
+    // inside nextCursorTurn keeps a timer only where MessageChannel is absent.
+    const timerDefer = fn => setTimeout(fn, 0);
     let cursorChannel = null;
     let cursorChannelUnavailable = false;
     const cursorWaiters = [];
@@ -35,17 +40,18 @@
             if (channel.port2.unref) channel.port2.unref();
           } catch (_) { cursorChannelUnavailable = true; cursorChannel = null; }
         }
-        if (!cursorChannel) { defer(resolve); return; }
+        if (!cursorChannel) { timerDefer(resolve); return; }
         cursorWaiters.push(resolve);
         if (cursorChannel.port1.ref) cursorChannel.port1.ref();
         try { cursorChannel.port2.postMessage(0); }
         catch (_) {
           cursorWaiters.pop();
           if (!cursorWaiters.length && cursorChannel.port1.unref) cursorChannel.port1.unref();
-          defer(resolve);
+          timerDefer(resolve);
         }
       });
     }
+    const defer = fn => { nextCursorTurn().then(fn); };
     function report(error) { try { onFatal(error); } catch (_) {} }
     function key(value) {
       const result = Array.isArray(value) && value.length === 1 ? value[0] : value;
@@ -119,17 +125,35 @@
             await rpc('batch', { databaseName: this.databaseName, operations });
             for (const job of this.jobs) job.request.success(undefined);
           } else {
-            for (const job of this.jobs) {
+            // Issue every job's RPC up front so a multi-request transaction
+            // pays one relay round trip instead of one per request (a direct
+            // IndexedDB transaction pipelines its queued requests), then
+            // deliver successes in the original job order. Single-request
+            // transactions -- the game's norm -- behave exactly as before.
+            const started = this.jobs.map(job => {
+              let promise;
               if (job.kind === 'get') {
-                const bytes = await rpc('get', { databaseName: this.databaseName, path: job.data.path });
-                job.request.success(bytes == null ? undefined : { path: [job.data.path], data: bytes });
+                promise = rpc('get', { databaseName: this.databaseName, path: job.data.path });
               } else if (job.kind === 'count') {
-                const count = await rpc('count', { databaseName: this.databaseName, ...job.data });
-                job.request.success(count);
+                promise = rpc('count', { databaseName: this.databaseName, ...job.data });
               } else if (job.kind === 'cursor') {
-                const paths = await rpc('list', { databaseName: this.databaseName, ...job.data });
-                await this.iterate(job.request, paths, job.data.direction);
-              } else throw new Error('Unsupported operation in a read transaction.');
+                promise = rpc('list', { databaseName: this.databaseName, ...job.data });
+              } else {
+                throw new Error('Unsupported operation in a read transaction.');
+              }
+              promise.catch(() => {}); // Delivered in job order below; avoid unhandled-rejection noise meanwhile.
+              return promise;
+            });
+            for (let index = 0; index < this.jobs.length; index++) {
+              const job = this.jobs[index];
+              const value = await started[index];
+              if (job.kind === 'get') {
+                job.request.success(value == null ? undefined : { path: [job.data.path], data: value });
+              } else if (job.kind === 'count') {
+                job.request.success(value);
+              } else if (job.kind === 'cursor') {
+                await this.iterate(job.request, value, job.data.direction);
+              }
             }
           }
           this.emit('complete');
