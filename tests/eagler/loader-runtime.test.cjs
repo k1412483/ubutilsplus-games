@@ -107,15 +107,41 @@ test('ID 5 preflights, injects runtime and relays binary data through the regist
   } finally { host.dispose(); }
 });
 
-test('runtime leaves the game mesh worker count to its adaptive pool', () => {
-  // The game trials mesh workers against measured frame times and rolls
-  // back losers; forcing a static count from hardware hints bypassed that
-  // safeguard. The runtime must not install a meshWorkerCount override.
+test('runtime only floors the mesh worker count on clearly capable devices', () => {
+  // The game's adaptive pool can learn a ceiling of one worker when a
+  // trial worker's boot coincides with a chunk-load burst, leaving meshing
+  // serial. Capable devices get an explicit floor instead; everything else
+  // keeps the adaptive default.
   const runtime = require('../../eagler_id5_runtime.js');
-  assert.equal(runtime.installMeshOptimization, undefined);
-  const source = fs.readFileSync(require('node:path').join(__dirname, '..', '..', 'eagler_id5_runtime.js'), 'utf8');
-  assert.doesNotMatch(source, /meshWorkerCount\s*=\s*2/);
-  assert.doesNotMatch(source, /installMeshOptimization\(/);
+  assert.equal(typeof runtime.installMeshOptimization, 'function');
+
+  function installedCount(hardware) {
+    const target = {};
+    assert.equal(runtime.installMeshOptimization(target, hardware), true);
+    const options = { meshWorkers: true, meshWorkerCount: -1 };
+    target.eaglercraftXOpts = options;
+    return target.eaglercraftXOpts.meshWorkerCount;
+  }
+  assert.equal(installedCount({ hardwareConcurrency: 8, deviceMemory: 8 }), 2);
+  assert.equal(installedCount({ hardwareConcurrency: 16, deviceMemory: 8 }), 3);
+  // Firefox/Safari have no deviceMemory hint; many-core devices still qualify.
+  assert.equal(installedCount({ hardwareConcurrency: 8 }), 2);
+
+  // Small or known-low-memory devices keep the adaptive pool.
+  assert.equal(runtime.installMeshOptimization({}, { hardwareConcurrency: 4, deviceMemory: 8 }), false);
+  assert.equal(runtime.installMeshOptimization({}, { hardwareConcurrency: 8, deviceMemory: 4 }), false);
+  assert.equal(runtime.installMeshOptimization({}, {}), false);
+
+  // An existing game options object is never intercepted.
+  const preset = { eaglercraftXOpts: { meshWorkerCount: -1 } };
+  assert.equal(runtime.installMeshOptimization(preset, { hardwareConcurrency: 16, deviceMemory: 8 }), false);
+
+  // The interceptor only converts the adaptive sentinel when mesh workers
+  // are enabled; other option shapes pass through unchanged.
+  const target = {};
+  runtime.installMeshOptimization(target, { hardwareConcurrency: 8, deviceMemory: 8 });
+  target.eaglercraftXOpts = { meshWorkers: false, meshWorkerCount: -1 };
+  assert.equal(target.eaglercraftXOpts.meshWorkerCount, -1);
 });
 
 test('sleep-aware timeout discounts suspended time but still fires on active time', async () => {

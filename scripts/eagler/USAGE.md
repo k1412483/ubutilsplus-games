@@ -9,6 +9,6 @@ The optional browser diagnostics require `playwright-core` and a Chromium execut
 
 - `npm run probe:eagler:browser` tests the sandbox and storage relay fixtures.
 - `npm run probe:eagler:extension` tests the extension with a renderer fixture.
-- `npm run probe:eagler:game` runs the actual game using a fixture host. This is slow; set `EAGLER_PROBE_SAVE=1` and `EAGLER_PROBE_RELOAD=1` to also test saving and reopening a world. Alternatively, set `EAGLER_PROBE_MESH_PREWARM=1` to simulate capable-device hints and check that the runtime leaves the game's adaptive mesh worker pool alone (without creating a world).
+- `npm run probe:eagler:game` runs the actual game using a fixture host. This is slow; set `EAGLER_PROBE_SAVE=1` and `EAGLER_PROBE_RELOAD=1` to also test saving and reopening a world. Alternatively, set `EAGLER_PROBE_MESH_PREWARM=1` to simulate capable-device hints and check that the runtime applies its capable-device mesh worker floor (without creating a world).
 
 These diagnostics use isolated browser data and are not a substitute for testing in a real PenguinMod project. Public game, loader, and extension paths remain at the repository root for compatibility.

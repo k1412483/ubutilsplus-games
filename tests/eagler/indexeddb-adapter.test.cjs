@@ -206,3 +206,46 @@ test('cursor scheduling falls back to timers when MessageChannel is unavailable'
   await commit(tx);
   assert.deepEqual(values, ['a', 'b', 'c']);
 });
+
+test('transactions accept requests queued from a following microtask', async () => {
+  const adapter = createAdapter({ rpc: async (op, payload) => {
+    if (op === 'open-schema') return { created: false };
+    if (op === 'get') return new TextEncoder().encode(payload.path).buffer;
+    throw new Error(`Unexpected operation ${op}`);
+  } });
+  const db = await open(adapter, 'worlds');
+  const tx = db.transaction('filesystem');
+  const store = tx.objectStore('filesystem');
+  let request;
+  // The request is added one microtask after the transaction is created,
+  // which is still inside the transaction's lifetime in real IndexedDB.
+  // The adapter's fast microtask start must defer to a task turn here
+  // instead of completing an empty transaction.
+  let resolveValue;
+  const valuePromise = new Promise(resolve => { resolveValue = resolve; });
+  Promise.resolve().then(() => {
+    request = store.get(['worlds/a/chunk.dat']);
+    request.addEventListener('success', () => resolveValue(request.result));
+  });
+  await commit(tx);
+  const value = await valuePromise;
+  assert.equal(new TextDecoder().decode(value.data), 'worlds/a/chunk.dat');
+});
+
+test('large cursors deliver every entry in order across yield batches', async () => {
+  const paths = Array.from({ length: 600 }, (_, index) => `worlds/a/chunk/${String(index).padStart(4, '0')}`);
+  const adapter = createAdapter({ rpc: async op => {
+    if (op === 'open-schema') return { created: false };
+    if (op === 'list') return [...paths];
+    throw new Error(`Unexpected operation ${op}`);
+  } });
+  const db = await open(adapter, 'worlds');
+  const tx = db.transaction('filesystem');
+  const found = [];
+  const req = tx.objectStore('filesystem').openCursor();
+  req.addEventListener('success', () => {
+    if (req.result) { found.push(req.result.key[0]); req.result.continue(); }
+  });
+  await commit(tx);
+  assert.deepEqual(found, paths);
+});

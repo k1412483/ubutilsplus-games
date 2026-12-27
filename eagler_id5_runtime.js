@@ -95,15 +95,40 @@
       }
     });
   }
-  // Deliberately no meshWorkerCount override: the game ships an adaptive
-  // mesh pool (meshWorkerCount: -1) that starts with one worker, trials a
-  // second only under sustained queue saturation, and rolls it back if
-  // frame times worsen. Forcing two workers from a static hardware sniff
-  // (logical core count and the coarse, Chrome-only deviceMemory bucket)
-  // bypassed that measured safeguard and left a second mesh worker
-  // competing with the integrated-server worker and the renderer on
-  // machines whose headline specs overstated their available headroom.
-  // The adaptive default reaches the right count on its own measurements.
+  // The game ships an adaptive mesh pool (meshWorkerCount: -1) that starts
+  // with one worker, trials another only under sustained queue saturation,
+  // and rolls it back -- learning a lower ceiling -- if frame times worsen
+  // during the trial. In this hosted layout that trial is easy to fail for
+  // reasons unrelated to steady-state meshing: the trial worker boots while
+  // chunk-load bursts are also competing for the client main thread (which
+  // relays every server-worker storage RPC), so the pool can learn a
+  // ceiling of one worker and never retry, leaving chunk meshing serial.
+  // On clearly capable devices, skip the trial trap with an explicit floor
+  // of two mesh workers (three on very wide machines). Everything else --
+  // smaller or unknown devices -- keeps the game's adaptive pool untouched.
+  function installMeshOptimization(target, hardware) {
+    const cores = Number(hardware && hardware.hardwareConcurrency);
+    const memory = Number(hardware && hardware.deviceMemory);
+    // deviceMemory is a coarse Chrome-only hint (undefined in Firefox and
+    // Safari, capped at 8 where present). Reject only known-low memory;
+    // unknown memory on an eight-core device is treated as capable.
+    const memoryKnownLow = Number.isFinite(memory) && memory > 0 && memory < 8;
+    if (!Number.isFinite(cores) || cores < 8 || memoryKnownLow ||
+        Object.prototype.hasOwnProperty.call(target, 'eaglercraftXOpts')) return false;
+    const workers = cores >= 16 ? 3 : 2;
+    try {
+      Object.defineProperty(target, 'eaglercraftXOpts', {
+        configurable: true, enumerable: true,
+        set(options) {
+          try {
+            if (options && options.meshWorkers === true && options.meshWorkerCount === -1) options.meshWorkerCount = workers;
+          } catch (_) { /* Frozen or unusual options retain their existing value. */ }
+          Object.defineProperty(target, 'eaglercraftXOpts', { configurable: true, enumerable: true, writable: true, value: options });
+        }
+      });
+      return true;
+    } catch (_) { return false; }
+  }
   function installWorker() {
     self.addEventListener('message', function init(event) {
       if (!event.data || event.data.type !== 'pm-id5-worker-init' || !event.ports || !event.ports[0]) return;
@@ -140,6 +165,7 @@
     });
     addEventListener('beforeunload', event => { if (calls.size()) { event.preventDefault(); event.returnValue = ''; } });
     try {
+      installMeshOptimization(window, window.navigator);
       Object.defineProperty(window, 'indexedDB', {
         configurable: true, value: EaglerId5IndexedDB.createAdapter({ rpc: (op, data) => calls.call(op, data), onFatal: fatal })
       });
@@ -189,5 +215,5 @@
       });
     } catch (error) { fatal(error); throw error; }
   }
-  return { installGame, installWorker, sleepAwareTimeout, storage };
+  return { installGame, installWorker, installMeshOptimization, sleepAwareTimeout, storage };
 });

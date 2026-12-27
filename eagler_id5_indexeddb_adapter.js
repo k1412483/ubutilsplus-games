@@ -51,7 +51,24 @@
         }
       });
     }
-    const defer = fn => { nextCursorTurn().then(fn); };
+    // Fast path for starting work on a microtask instead of spending a
+    // full task turn first. Filesystem callers queue their requests
+    // synchronously right after creating a transaction (or attaching
+    // handlers after open()), so by the time a microtask runs the work
+    // list is complete and the RPC can be issued immediately -- saving one
+    // event-loop hop per operation, which matters when chunk loading
+    // performs thousands of single-file transactions. If nothing has been
+    // queued yet, fall back to a task turn so requests added from a later
+    // microtask still land inside the transaction, matching real
+    // IndexedDB lifetime rules.
+    function deferWhenReady(isReady, fn) {
+      // Two microtask hops: requests added synchronously, or from a
+      // continuation queued at creation time, are visible by the check.
+      Promise.resolve().then(() => Promise.resolve()).then(() => {
+        if (isReady()) fn();
+        else nextCursorTurn().then(fn);
+      });
+    }
     function report(error) { try { onFatal(error); } catch (_) {} }
     function key(value) {
       const result = Array.isArray(value) && value.length === 1 ? value[0] : value;
@@ -100,7 +117,7 @@
     class Transaction extends Events {
       constructor(databaseName, mode) {
         super(); this.databaseName = databaseName; this.mode = mode; this.jobs = []; this.started = false; this.error = null;
-        defer(() => this.run());
+        deferWhenReady(() => this.jobs.length > 0, () => this.run());
       }
       objectStore(name) {
         if (name !== 'filesystem') throw new Error('Unknown filesystem object store.');
@@ -169,6 +186,7 @@
       }
       async iterate(request, paths, direction) {
         let index = 0;
+        let sinceYield = 0;
         while (index < paths.length) {
           const current = paths[index];
           let next = null;
@@ -189,7 +207,14 @@
           request.success(cursor);
           if (next === null) return;
           index = next;
-          await nextCursorTurn();
+          // Deliver entries in batches between task turns instead of one
+          // turn per entry. Listing a chunk directory in a large world
+          // yields thousands of entries; a turn per entry dominated the
+          // listing time. The cursor contract already requires continue()
+          // to be called synchronously from the success handler, so
+          // batching only removes scheduling hops. Yielding periodically
+          // still keeps long listings from starving other tasks.
+          if (++sinceYield >= 256) { sinceYield = 0; await nextCursorTurn(); }
         }
         request.success(null);
       }
@@ -233,7 +258,7 @@
       open(name, version = 1) {
         if (typeof name !== 'string' || !name || version !== 1) throw new TypeError('Unsupported filesystem database.');
         const request = new Request();
-        defer(async () => {
+        deferWhenReady(() => true, async () => {
           try {
             const schema = await rpc('open-schema', { databaseName: name });
             if (!schema || typeof schema.created !== 'boolean') throw new Error('Invalid filesystem schema response.');
