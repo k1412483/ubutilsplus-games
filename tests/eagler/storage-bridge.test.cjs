@@ -1,9 +1,9 @@
 'use strict';
-// Host-component tests only: the client adapter and PenguinMod wiring are not implemented.
+// Host-component tests using a mocked IndexedDB implementation.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { IDBFactory, IDBKeyRange } = require('fake-indexeddb');
-const { createHostBridge, NAMESPACE, DATABASE, PROTOCOL } = require('./penguinmod_repo_game_loader.js');
+const { createHostBridge, NAMESPACE, DATABASE, PROTOCOL } = require('../../penguinmod_repo_game_loader.js');
 
 function setup(factory = new IDBFactory()) {
   let listener;
@@ -188,7 +188,7 @@ test('packaged client and server contain the filesystem contract the adapter mus
   // Inspect string literals only. This is not a client-compatibility test.
   const fs = require('node:fs');
   const zlib = require('node:zlib');
-  const html = fs.readFileSync(require('node:path').join(__dirname, 'eaglercraft-26.2-0.5.html'), 'utf8');
+  const html = fs.readFileSync(require('node:path').join(__dirname, '..', '..', 'eaglercraft-26.2-0.5.html'), 'utf8');
   for (const id of ['eag-inline-wasm-br', 'eag-inline-server-wasm-br']) {
     const m = html.match(new RegExp('<script[^>]+id="' + id + '"[^>]*>([\\s\\S]*?)</script>'));
     assert.ok(m, `Missing ${id}`);

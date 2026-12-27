@@ -2,14 +2,14 @@
 /*
  * OPTIONAL DIAGNOSTIC — uses the actual loader with a fixture host, not PenguinMod.
  * It uses a fresh isolated browser context, not real saves. Software WebGL is slow.
- * Requires playwright-core and EAGLER_CHROMIUM; see the draft PR for details.
+ * Requires playwright-core and EAGLER_CHROMIUM.
  */
 const fs = require("fs");
 const http = require("http");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { chromium } = require("playwright-core");
-const root = __dirname;
+const root = require('node:path').resolve(__dirname, '..', '..');
 if (!process.env.EAGLER_CHROMIUM)
   throw new Error("Set EAGLER_CHROMIUM to a Chromium executable.");
 const channel = crypto.randomBytes(24).toString('hex');
@@ -43,6 +43,13 @@ const loader = fs.readFileSync(root + '/loader.html', 'utf8');
   const page = await browser.newPage({
     viewport: { width: 1000, height: 800 },
   });
+  if (process.env.EAGLER_PROBE_MESH_PREWARM === '1') {
+    // Exercise the capable-device path without relying on the host's hardware.
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'hardwareConcurrency', { configurable: true, value: 8 });
+      Object.defineProperty(navigator, 'deviceMemory', { configurable: true, value: 8 });
+    });
+  }
   const logs = [];
   page.on("console", (m) => {
     logs.push(m.text());
@@ -106,6 +113,13 @@ const loader = fs.readFileSync(root + '/loader.html', 'utf8');
   await page.waitForTimeout(2000);
   await page.mouse.click(500, 372);
   await page.waitForTimeout(25000);
+  if (process.env.EAGLER_PROBE_MESH_PREWARM === '1') {
+    assert(logs.some(line => /prewarm: starting 2 mesh worker/.test(line)), 'Expected two prewarmed mesh workers');
+    console.log('Actual game prewarmed two mesh workers with simulated capable-device hints.');
+    await browser.close();
+    server.close();
+    return;
+  }
   await page.mouse.click(500, 300);
   await page.waitForTimeout(4000);
   await page.mouse.click(250, 750);

@@ -725,6 +725,8 @@
       frame.title = frameName === 'penguinmod-game:catalog' ? 'Game catalog' : 'Selected game loader';
       frame.name = frameName;
       frame.setAttribute('name', frameName);
+      // Both this launcher frame and the inner ID 5 game frame need pointer
+      // lock permission. Keep the loader sandboxed without same-origin access.
       frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups allow-pointer-lock');
       frame.setAttribute('allow', 'fullscreen; autoplay; gamepad');
       frame.setAttribute('allowfullscreen', '');

@@ -67,6 +67,28 @@
       }
     });
   }
+  // The bundled game supports a positive meshWorkerCount override. Its
+  // adaptive default starts with one worker; on clearly capable devices,
+  // prewarm two to let chunk meshes be built in parallel sooner. Unknown or
+  // smaller devices retain the game's own adaptive resource safeguards.
+  function installMeshOptimization(target, hardware) {
+    const cores = Number(hardware && hardware.hardwareConcurrency);
+    const memory = Number(hardware && hardware.deviceMemory);
+    if (!Number.isFinite(cores) || cores < 8 || !Number.isFinite(memory) || memory < 8 ||
+        Object.prototype.hasOwnProperty.call(target, 'eaglercraftXOpts')) return false;
+    try {
+      Object.defineProperty(target, 'eaglercraftXOpts', {
+        configurable: true, enumerable: true,
+        set(options) {
+          try {
+            if (options && options.meshWorkers === true && options.meshWorkerCount === -1) options.meshWorkerCount = 2;
+          } catch (_) { /* Frozen or unusual options retain their existing value. */ }
+          Object.defineProperty(target, 'eaglercraftXOpts', { configurable: true, enumerable: true, writable: true, value: options });
+        }
+      });
+      return true;
+    } catch (_) { return false; }
+  }
   function installWorker() {
     self.addEventListener('message', function init(event) {
       if (!event.data || event.data.type !== 'pm-id5-worker-init' || !event.ports || !event.ports[0]) return;
@@ -103,6 +125,7 @@
     });
     addEventListener('beforeunload', event => { if (calls.size()) { event.preventDefault(); event.returnValue = ''; } });
     try {
+      installMeshOptimization(window, window.navigator);
       Object.defineProperty(window, 'indexedDB', {
         configurable: true, value: EaglerId5IndexedDB.createAdapter({ rpc: (op, data) => calls.call(op, data), onFatal: fatal })
       });
@@ -152,5 +175,5 @@
       });
     } catch (error) { fatal(error); throw error; }
   }
-  return { installGame, installWorker, storage };
+  return { installGame, installWorker, installMeshOptimization, storage };
 });

@@ -1729,7 +1729,12 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
 
   async function loadGame(gameId, game) {
     notice.hidden = true;
-    if (gameId === '5') eaglerStorageFailure = null;
+    if (gameId === '5') {
+      eaglerStorageFailure = null;
+      // Pointer lock needs permission on every sandboxed ancestor, including
+      // this inner game frame. Do not grant same-origin access.
+      gameFrame.sandbox.add('allow-pointer-lock');
+    }
     if (activeZipSession && activeZipSession.timer) clearTimeout(activeZipSession.timer);
     activeZipSession = null;
     const bufferMode = getBufferMode();

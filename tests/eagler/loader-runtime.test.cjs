@@ -4,7 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const html = fs.readFileSync(require('node:path').join(__dirname, 'loader.html'), 'utf8');
+const html = fs.readFileSync(require('node:path').join(__dirname, '..', '..', 'loader.html'), 'utf8');
 
 test('loader script parses and preserves ID 5 mapping and sandbox', () => {
   const outer = html.match(/<script>\s*([\s\S]*?)\s*<\/script>/i);
@@ -24,9 +24,9 @@ test('new development files are not discovered as games', async () => {
   const files = [
     'eaglercraft-26.2-0.5.html', 'loader.html', 'penguinmod_repo_game_loader.js',
     'package.json', 'package-lock.json', '.gitignore', 'README_eagler_id5_storage.md',
-    'test_loader_runtime.cjs', 'test_eagler_storage_bridge.cjs', 'test_eagler_browser_probe.cjs',
+    'tests/eagler/loader-runtime.test.cjs', 'tests/eagler/storage-bridge.test.cjs', 'scripts/eagler/test_eagler_browser_probe.cjs',
     'eagler_id5_indexeddb_adapter.js', 'eagler_id5_runtime.js', 'penguinmod_repo_game_loader_extension.js',
-    'test_eagler_idb_adapter.cjs', 'test_eagler_actual_game_probe.cjs', 'test_eagler_extension_probe.cjs',
+    'tests/eagler/indexeddb-adapter.test.cjs', 'scripts/eagler/test_eagler_actual_game_probe.cjs', 'scripts/eagler/test_eagler_extension_probe.cjs',
     'new-game.html'
   ];
   const context = {
@@ -44,7 +44,7 @@ test('new development files are not discovered as games', async () => {
 
 test('ID 5 preflights, injects runtime and relays binary data through the registered host', async () => {
   const { IDBFactory, IDBKeyRange } = require('fake-indexeddb');
-  const { createHostBridge } = require('./penguinmod_repo_game_loader.js');
+  const { createHostBridge } = require('../../penguinmod_repo_game_loader.js');
   let hostListener;
   const listeners = new Set();
   const replies = [];
@@ -65,7 +65,7 @@ test('ID 5 preflights, injects runtime and relays binary data through the regist
     postMessage(data) { queueMicrotask(() => { for (const listener of [...listeners]) listener({ source: parent, data }); }); }
   };
   const gameWindow = { postMessage(data) { replies.push(data); } };
-  const frame = { contentWindow: gameWindow };
+  const frame = { contentWindow: gameWindow, sandbox: new Set() };
   const host = createHostBridge({ hostWindow, indexedDB: new IDBFactory(), IDBKeyRange });
   host.setActiveFrame(child, 'unpredictable-host-channel-for-test');
   const script = html.match(/<script>\s*([\s\S]*?)\s*<\/script>/i)[1];
@@ -74,7 +74,7 @@ test('ID 5 preflights, injects runtime and relays binary data through the regist
     window: child,
     document: { getElementById(id) { return id === 'notice' ? notice : frame; } },
     fetch: async url => {
-      if (url.includes('eagler_id5_')) return new Response(fs.readFileSync(require('node:path').join(__dirname, new URL(url).pathname.split('/').pop()), 'utf8'));
+      if (url.includes('eagler_id5_')) return new Response(fs.readFileSync(require('node:path').join(__dirname, '..', '..', new URL(url).pathname.split('/').pop()), 'utf8'));
       return new Response('<html><head></head><body><!--' + 'x'.repeat(140000) + '--></body></html>');
     }
   };
@@ -82,6 +82,8 @@ test('ID 5 preflights, injects runtime and relays binary data through the regist
   try {
     await context.loadGame('5', { url: 'https://example.test/game.html', path: 'eaglercraft-26.2-0.5.html', name: 'ID 5' });
     assert.equal(frame.src, 'blob:test');
+    assert.ok(frame.sandbox.has('allow-pointer-lock'));
+    assert.ok(!frame.sandbox.has('allow-same-origin'));
     const output = await prepared.text();
     assert.ok(output.includes('EaglerId5Runtime.installGame('));
     assert.ok(output.includes('createAdapter'));
@@ -105,8 +107,36 @@ test('ID 5 preflights, injects runtime and relays binary data through the regist
   } finally { host.dispose(); }
 });
 
+test('mesh worker optimization is bounded by hardware and respects game options', () => {
+  const { installMeshOptimization } = require('../../eagler_id5_runtime.js');
+  const capable = { hardwareConcurrency: 8, deviceMemory: 8 };
+  for (const hardware of [{ hardwareConcurrency: 4, deviceMemory: 8 },
+    { hardwareConcurrency: 16, deviceMemory: 4 }, { hardwareConcurrency: 16 }]) {
+    const target = {};
+    assert.equal(installMeshOptimization(target, hardware), false);
+    target.eaglercraftXOpts = { meshWorkers: true, meshWorkerCount: -1 };
+    assert.equal(target.eaglercraftXOpts.meshWorkerCount, -1);
+  }
+  const target = {};
+  assert.equal(installMeshOptimization(target, capable), true);
+  target.eaglercraftXOpts = { meshWorkers: true, meshWorkerCount: -1 };
+  assert.equal(target.eaglercraftXOpts.meshWorkerCount, 2);
+  assert.equal(Object.getOwnPropertyDescriptor(target, 'eaglercraftXOpts').writable, true);
+  for (const options of [{ meshWorkers: false, meshWorkerCount: -1 },
+    { meshWorkers: true, meshWorkerCount: 4 }]) {
+    const other = {};
+    installMeshOptimization(other, capable);
+    other.eaglercraftXOpts = options;
+    assert.strictEqual(other.eaglercraftXOpts, options);
+    assert.notEqual(other.eaglercraftXOpts.meshWorkerCount, 2);
+  }
+  const existing = { eaglercraftXOpts: { meshWorkerCount: 1 } };
+  assert.equal(installMeshOptimization(existing, capable), false);
+  assert.equal(existing.eaglercraftXOpts.meshWorkerCount, 1);
+});
+
 test('preference storage supports the Storage API and forwards writes', () => {
-  const { storage } = require('./eagler_id5_runtime.js');
+  const { storage } = require('../../eagler_id5_runtime.js');
   const writes = [];
   const prefs = storage({ volume: '0.4' }, (op, payload) => writes.push({ op, payload }));
   assert.equal(prefs.getItem('volume'), '0.4');
@@ -125,7 +155,7 @@ test('ID 5 without an embedding host fails closed before fetching the game', asy
   child.parent = child;
   const script = html.match(/<script>\s*([\s\S]*?)\s*<\/script>/i)[1];
   const context = { Blob, TextEncoder, URL, URLSearchParams, AbortController, setTimeout, clearTimeout,
-    window: child, document: { getElementById(id) { return id === 'notice' ? notice : {}; } },
+    window: child, document: { getElementById(id) { return id === 'notice' ? notice : { sandbox: new Set() }; } },
     fetch() { fetched = true; } };
   vm.runInNewContext(script.replace('  initializeLoader();', '  globalThis.loadGame = loadGame;'), context);
   await context.loadGame('5', { url: 'https://example.test/game.html', path: 'eaglercraft-26.2-0.5.html' });

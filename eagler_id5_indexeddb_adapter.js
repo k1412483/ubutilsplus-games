@@ -13,6 +13,39 @@
   function createAdapter({ rpc, onFatal = () => {} }) {
     if (typeof rpc !== 'function') throw new TypeError('A persistent storage RPC is required.');
     const defer = fn => setTimeout(fn, 0);
+    // Cursor callbacks need separate tasks, but a chain of timers is clamped
+    // by browsers to several milliseconds per entry. MessageChannel keeps
+    // callbacks asynchronous without that per-file delay when listing worlds.
+    let cursorChannel = null;
+    let cursorChannelUnavailable = false;
+    const cursorWaiters = [];
+    function nextCursorTurn() {
+      return new Promise(resolve => {
+        if (!cursorChannel && !cursorChannelUnavailable) {
+          try {
+            if (typeof MessageChannel !== 'function') throw new Error('MessageChannel unavailable');
+            cursorChannel = new MessageChannel();
+            const channel = cursorChannel;
+            channel.port1.onmessage = () => {
+              const next = cursorWaiters.shift();
+              if (!cursorWaiters.length && channel.port1.unref) channel.port1.unref();
+              if (next) next();
+            };
+            if (channel.port1.unref) channel.port1.unref();
+            if (channel.port2.unref) channel.port2.unref();
+          } catch (_) { cursorChannelUnavailable = true; cursorChannel = null; }
+        }
+        if (!cursorChannel) { defer(resolve); return; }
+        cursorWaiters.push(resolve);
+        if (cursorChannel.port1.ref) cursorChannel.port1.ref();
+        try { cursorChannel.port2.postMessage(0); }
+        catch (_) {
+          cursorWaiters.pop();
+          if (!cursorWaiters.length && cursorChannel.port1.unref) cursorChannel.port1.unref();
+          defer(resolve);
+        }
+      });
+    }
     function report(error) { try { onFatal(error); } catch (_) {} }
     function key(value) {
       const result = Array.isArray(value) && value.length === 1 ? value[0] : value;
@@ -132,7 +165,7 @@
           request.success(cursor);
           if (next === null) return;
           index = next;
-          await new Promise(resolve => defer(resolve));
+          await nextCursorTurn();
         }
         request.success(null);
       }
