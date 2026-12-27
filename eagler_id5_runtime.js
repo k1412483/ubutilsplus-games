@@ -134,19 +134,60 @@
       if (!event.data || event.data.type !== 'pm-id5-worker-init' || !event.ports || !event.ports[0]) return;
       event.stopImmediatePropagation();
       self.removeEventListener('message', init);
-      const port = event.ports[0];
+      // The init message carries a direct MessagePort to the host bridge
+      // (ports[0]) and the legacy frame-relayed port (ports[1]). Relayed
+      // storage round-trips through the game frame's main thread -- the
+      // renderer -- so a long frame (chunk meshing, GC) stalls every
+      // server storage request, including the integrated server's
+      // synchronous chunk fetches on its tick thread. Prefer the direct
+      // port when the host acknowledges it; until the choice is made,
+      // requests are buffered (their buffers are not yet transferred).
+      // A loader/host without direct-port support never acknowledges, so
+      // after a short wait the buffered requests fall back to the relay
+      // port, preserving the previous behaviour exactly. A single-port
+      // init (older frame) is treated as the relay and used immediately.
+      const direct = event.ports[0];
+      const relay = event.ports[1] || null;
       let failed = false;
       function fatal(error) {
         if (failed) return; failed = true;
-        try { port.postMessage({ type: 'fatal', message: String(error && error.message || error) }); } catch (_) {}
+        const message = { type: 'fatal', message: String(error && error.message || error) };
+        try { if (relay) relay.postMessage(message); } catch (_) {}
+        try { direct.postMessage(message); } catch (_) {}
       }
-      const calls = pendingCalls((request, buffers) => port.postMessage({ type: 'request', ...request }, buffers), fatal);
-      port.onmessage = e => { if (e.data && e.data.type === 'response') calls.receive(e.data); };
+      let chosen = relay ? null : direct;
+      const buffered = [];
+      function choose(port) {
+        if (chosen) return;
+        chosen = port;
+        for (const [request, buffers] of buffered.splice(0)) {
+          try { port.postMessage({ type: 'request', ...request }, buffers); }
+          catch (error) { fatal(error); }
+        }
+      }
+      const calls = pendingCalls((request, buffers) => {
+        if (!chosen) { buffered.push([request, buffers]); return; }
+        try { chosen.postMessage({ type: 'request', ...request }, buffers); }
+        catch (error) { fatal(error); }
+      }, fatal);
+      function onPortMessage(e) {
+        const d = e.data;
+        if (!d) return;
+        if (d.type === 'pm-id5-port-ready') choose(direct);
+        else if (d.type === 'response') calls.receive(d);
+      }
+      direct.onmessage = onPortMessage;
+      if (relay && relay !== direct) relay.onmessage = onPortMessage;
       try {
         Object.defineProperty(self, 'indexedDB', {
           configurable: true, value: EaglerId5IndexedDB.createAdapter({ rpc: (op, data) => calls.call(op, data), onFatal: fatal })
         });
-        port.postMessage({ type: 'ready' });
+        if (relay) relay.postMessage({ type: 'ready' });
+        else direct.postMessage({ type: 'ready' });
+        if (relay) {
+          direct.postMessage({ type: 'pm-id5-port-hello' });
+          sleepAwareTimeout(2500, () => choose(relay));
+        }
       } catch (error) { fatal(error); }
     });
   }
@@ -193,6 +234,12 @@
           try { worker = Reflect.construct(target, [bootstrap, ...args.slice(1)], newTarget); }
           catch (error) { revoke(bootstrap); fatal(error); throw error; }
           const channel = new MessageChannel();
+          // Direct port to the host bridge (registered with the loader
+          // below). The worker prefers it over the frame relay above so
+          // server storage stops waiting on renderer frames; if the host
+          // never acknowledges the port, the worker falls back to this
+          // relay channel unchanged.
+          const direct = new MessageChannel();
           channel.port1.onmessage = async event => {
             const d = event.data;
             if (!d) return;
@@ -208,8 +255,11 @@
           worker.addEventListener('error', () => fatal(new Error('The integrated-server worker failed.')));
           const terminate = worker.terminate.bind(worker);
           worker.terminate = function () { channel.port1.close(); revoke(bootstrap); return terminate(); };
-          try { worker.postMessage({ type: 'pm-id5-worker-init' }, [channel.port2]); }
+          try { worker.postMessage({ type: 'pm-id5-worker-init' }, [direct.port2, channel.port2]); }
           catch (error) { worker.terminate(); fatal(error); throw error; }
+          try {
+            parent.postMessage({ type: 'pm-id5-worker-port', secret: config.secret }, '*', [direct.port1]);
+          } catch (_) { /* The worker falls back to the frame relay. */ }
           return worker;
         }
       });

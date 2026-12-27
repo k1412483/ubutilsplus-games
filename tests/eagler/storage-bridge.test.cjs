@@ -415,3 +415,48 @@ test('schema metadata upgrade preserves existing version-one files and preferenc
     assert.equal(ok(await h.send('open-schema', { databaseName: 'resourcePacks' })).created, true);
   } finally { h.bridge.dispose(); }
 });
+
+test('host bridge serves storage over a registered direct worker port', async () => {
+  const h = setup();
+  try {
+    const bytes = new Uint8Array([9, 8, 7]).buffer;
+    ok(await h.send('put', { databaseName: 'worlds', path: 'worlds/a/level.dat', bytes }));
+    const sent = [];
+    let closed = false;
+    const port = {
+      onmessage: null, onmessageerror: null,
+      postMessage(data, transfer) { sent.push({ data, transfer }); },
+      start() {}, close() { closed = true; },
+    };
+    // Registration arrives from the loader frame (the session source)
+    // carrying the session channel and the transferred port.
+    h.event({ source: h.frame, data: { type: 'worker-port', protocol: PROTOCOL, namespace: NAMESPACE, channel: h.channel }, ports: [port] });
+    assert.equal(typeof port.onmessage, 'function');
+    port.onmessage({ data: { type: 'pm-id5-port-hello' } });
+    assert.deepEqual(sent.map(m => m.data.type), ['pm-id5-port-ready']);
+    port.onmessage({ data: { type: 'request', id: 1, op: 'get', payload: { databaseName: 'worlds', path: 'worlds/a/level.dat' } } });
+    for (let i = 0; i < 100 && sent.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    const response = sent[1];
+    assert.equal(response.data.type, 'response');
+    assert.equal(response.data.id, 1);
+    assert.equal(response.data.ok, true, response.data.error);
+    assert.deepEqual([...new Uint8Array(response.data.result)], [9, 8, 7]);
+    assert.equal(response.transfer[0], response.data.result);
+    // Duplicate/stale ids are ignored, mirroring the window relay.
+    port.onmessage({ data: { type: 'request', id: 1, op: 'get', payload: { databaseName: 'worlds', path: 'worlds/a/level.dat' } } });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(sent.length, 2);
+    // Ending the session closes registered ports.
+    h.bridge.clearActiveFrame();
+    assert.equal(closed, true);
+  } finally { h.bridge.dispose(); }
+});
+
+test('host bridge ignores direct-port registration with a wrong channel', async () => {
+  const h = setup();
+  try {
+    const port = { onmessage: null, postMessage() { throw new Error('must not be used'); }, start() {}, close() {} };
+    h.event({ source: h.frame, data: { type: 'worker-port', protocol: PROTOCOL, namespace: NAMESPACE, channel: 'wrong-channel-value-1234' }, ports: [port] });
+    assert.equal(port.onmessage, null);
+  } finally { h.bridge.dispose(); }
+});
