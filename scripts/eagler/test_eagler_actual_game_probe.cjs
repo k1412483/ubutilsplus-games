@@ -114,11 +114,11 @@ const loader = fs.readFileSync(root + '/loader.html', 'utf8');
   await page.mouse.click(500, 372);
   await page.waitForTimeout(25000);
   if (process.env.EAGLER_PROBE_MESH_PREWARM === '1') {
-    // The runtime no longer forces a mesh worker count from hardware hints;
-    // the game's adaptive pool (starting at one worker) decides for itself.
-    assert(!logs.some(line => /\(explicit override\)/.test(line)), 'Mesh worker count was forced instead of left adaptive');
-    assert(!logs.some(line => /prewarm: starting 2 mesh worker/.test(line)), 'Two mesh workers were prewarmed despite the adaptive default');
-    console.log('Actual game kept its adaptive mesh worker pool with simulated capable-device hints.');
+    // With simulated capable-device hints (8 cores / 8 GiB), the runtime
+    // floors the mesh pool at two workers instead of letting the adaptive
+    // trial learn a ceiling of one during chunk-load bursts.
+    assert(logs.some(line => /prewarm: starting 2 mesh worker/.test(line)), 'Two mesh workers were not prewarmed on the simulated capable device');
+    console.log('Actual game applied the capable-device mesh worker floor with simulated hints.');
     await browser.close();
     server.close();
     return;
