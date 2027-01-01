@@ -1467,7 +1467,7 @@
 </scr` + `ipt>`;
   }
 
-  async function prepareLargeGameBlob(sourceBlob, baseURL, gameId, game, eaglerShim = '') {
+  async function prepareLargeGameBlob(sourceBlob, baseURL, gameId, game, eaglerShim = '', smcShim = '') {
     const policy = gamePolicyFor(game);
     const path = String(game && game.path || '').split('/').pop().toLowerCase();
     if (policy.rollingSky) {
@@ -1498,7 +1498,7 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
 .sc-layers,.sc-canvas{width:100%!important;height:100%!important}
 </style>` : '';
     const diagnosticsShim = isSMC ? superMarioConstructDiagnosticsShim() : '';
-    const injections = [baseTag, storageShim, constructShim, diagnosticsShim].join('');
+    const injections = [baseTag, storageShim, isSMC ? smcShim : '', constructShim, diagnosticsShim].join('');
 
     const tailSize = Math.min(sourceBlob.size, 128 * 1024);
     let tailStart = sourceBlob.size - tailSize;
@@ -1768,6 +1768,84 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     if (activeEaglerSession && activeEaglerSession.pending.size) { event.preventDefault(); event.returnValue = ''; }
   });
 
+  // Super Mario Construct has its own host namespace and does not share ID 5 storage.
+  let activeSmcSession = null;
+  let smcStorageFailure = null;
+  function stopSmcStorage(message) {
+    const session = activeSmcSession;
+    if (!session) return;
+    activeSmcSession = null;
+    for (const entry of session.pending.values()) clearTimeout(entry.timer);
+    session.pending.clear();
+    smcStorageFailure = `Super Mario Construct persistent storage failed. The game was stopped to protect your saves.\n${message}`;
+    if (activeController) activeController.abort();
+    gameFrame.src = 'about:blank';
+    fail(smcStorageFailure);
+  }
+  async function prepareSmcStorage(signal) {
+    const protocol = 'pm-smc-storage-v1';
+    const channel = await new Promise((resolve, reject) => {
+      if (!window.parent || window.parent === window) { reject(new Error('Super Mario Construct requires the PenguinMod persistent storage host.')); return; }
+      let connected = null;
+      const timeout = setTimeout(() => finish(new Error('Super Mario Construct storage host did not respond.')), 8000);
+      function finish(error, result) {
+        clearTimeout(timeout); window.removeEventListener('message', receive);
+        if (error) reject(error); else resolve(result);
+      }
+      function receive(event) {
+        const data = event.data;
+        if (event.source !== window.parent || !data || data.protocol !== protocol) return;
+        if (data.type === 'connect' && connected === null && typeof data.channel === 'string' && data.channel.length >= 16) {
+          connected = data.channel;
+          try { window.parent.postMessage({ protocol, channel: connected, type: 'request', id: 1, op: 'preflight' }, '*'); }
+          catch (error) { finish(error); }
+        } else if (data.type === 'response' && connected && data.channel === connected && data.id === 1) {
+          if (data.ok !== true) finish(new Error(data.error || 'Storage preflight failed.'));
+          else finish(null, connected);
+        }
+      }
+      window.addEventListener('message', receive);
+      try { window.parent.postMessage({ protocol, type: 'ready' }, '*'); } catch (error) { finish(error); }
+    });
+    if (!window.crypto || typeof window.crypto.getRandomValues !== 'function') throw new Error('Secure random values are unavailable.');
+    const random = new Uint8Array(24); window.crypto.getRandomValues(random);
+    const secret = Array.from(random, byte => byte.toString(16).padStart(2, '0')).join('');
+    const response = await fetch(gameURLFromPath('super_mario_construct_runtime.js'), { mode: 'cors', credentials: 'omit', cache: 'no-store', signal });
+    if (!response.ok) throw new Error(`Super Mario Construct runtime returned HTTP ${response.status}.`);
+    const source = await response.text();
+    if (!source || source.length > 1024 * 1024 || /<\/script/i.test(source)) throw new Error('Invalid Super Mario Construct storage runtime.');
+    activeSmcSession = { channel, secret, nextHostId: 1, lastGameId: 0, pending: new Map() };
+    return `<script>\n${source}\nSuperMarioConstructRuntime.installGame(window, ${JSON.stringify(secret)});\n</scr` + `ipt>`;
+  }
+  window.addEventListener('message', event => {
+    const session = activeSmcSession;
+    const data = event.data;
+    if (!session || !data || typeof data !== 'object') return;
+    if (event.source === gameFrame.contentWindow && data.secret === session.secret) {
+      if (data.type === 'pm-smc-fatal') { stopSmcStorage(String(data.message || 'Game storage error.')); return; }
+      if (data.type !== 'pm-smc-request' || !Number.isSafeInteger(data.id) || data.id <= session.lastGameId ||
+          !['get', 'set', 'delete', 'clear', 'keys', 'values', 'entries'].includes(data.op)) return;
+      session.lastGameId = data.id;
+      const hostId = ++session.nextHostId;
+      const timer = setTimeout(() => stopSmcStorage('The storage host did not acknowledge a request.'), 65000);
+      session.pending.set(hostId, { gameId: data.id, timer });
+      try { window.parent.postMessage({ protocol: 'pm-smc-storage-v1', channel: session.channel, type: 'request', id: hostId,
+        op: data.op, container: data.container, key: data.key, value: data.value }, '*'); }
+      catch (error) { stopSmcStorage(String(error && error.message || error)); }
+    } else if (event.source === window.parent && data.protocol === 'pm-smc-storage-v1' && data.channel === session.channel &&
+        data.type === 'response' && Number.isSafeInteger(data.id) && typeof data.ok === 'boolean') {
+      const pending = session.pending.get(data.id);
+      if (!pending) return;
+      session.pending.delete(data.id); clearTimeout(pending.timer);
+      if (!data.ok) { stopSmcStorage(String(data.error || 'Storage request failed.')); return; }
+      try { gameFrame.contentWindow.postMessage({ type: 'pm-smc-response', secret: session.secret, id: pending.gameId, ok: true, result: data.result }, '*'); }
+      catch (error) { stopSmcStorage(String(error && error.message || error)); }
+    }
+  });
+  window.addEventListener('beforeunload', event => {
+    if (activeSmcSession && activeSmcSession.pending.size) { event.preventDefault(); event.returnValue = ''; }
+  });
+
   async function loadGame(gameId, game) {
     notice.hidden = true;
     if (gameId === '5') {
@@ -1784,6 +1862,13 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     loadTimer = setTimeout(() => activeController && activeController.abort(), 5 * 60 * 1000);
     try {
       let eaglerShim = '';
+      let smcShim = '';
+      if (policy.superMarioConstruct) {
+        smcStorageFailure = null;
+        fail('Checking persistent storage for Super Mario Construct…');
+        smcShim = await prepareSmcStorage(activeController.signal);
+        notice.hidden = true;
+      }
       if (gameId === '5') {
         fail('Checking persistent storage for Eaglercraft ID 5…');
         eaglerShim = await prepareEaglerStorage(activeController.signal);
@@ -1813,7 +1898,7 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
       } else {
         const sourceBlob = await readHTMLBlob(response, activeController.signal, bufferMode);
         if (gameId === '5' || policy.blobBacked || sourceBlob.size > MAX_BUFFER_BYTES) {
-          const preparedBlob = await prepareLargeGameBlob(sourceBlob, sourceBaseURL, gameId, game, eaglerShim);
+          const preparedBlob = await prepareLargeGameBlob(sourceBlob, sourceBaseURL, gameId, game, eaglerShim, smcShim);
           if (activeBlobURL) URL.revokeObjectURL(activeBlobURL);
           activeBlobURL = URL.createObjectURL(preparedBlob);
           gameFrame.src = activeBlobURL;
@@ -1841,6 +1926,11 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
         activeEaglerSession = null;
       }
       if (gameId === '5' && eaglerStorageFailure) { fail(eaglerStorageFailure); return; }
+      if (policy.superMarioConstruct && activeSmcSession) {
+        for (const pending of activeSmcSession.pending.values()) clearTimeout(pending.timer);
+        activeSmcSession = null;
+      }
+      if (policy.superMarioConstruct && smcStorageFailure) { fail(smcStorageFailure); return; }
       const message = error && error.name === 'AbortError'
         ? 'Loading timed out or was cancelled.'
         : (error && error.message ? error.message : String(error));
@@ -1889,6 +1979,10 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden}
     if (activeEaglerSession) {
       for (const pending of activeEaglerSession.pending.values()) pending.cancel();
       activeEaglerSession = null;
+    }
+    if (activeSmcSession) {
+      for (const pending of activeSmcSession.pending.values()) clearTimeout(pending.timer);
+      activeSmcSession = null;
     }
     if (activeBlobURL) {
       URL.revokeObjectURL(activeBlobURL);
