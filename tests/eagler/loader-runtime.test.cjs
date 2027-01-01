@@ -107,32 +107,87 @@ test('ID 5 preflights, injects runtime and relays binary data through the regist
   } finally { host.dispose(); }
 });
 
-test('mesh worker optimization is bounded by hardware and respects game options', () => {
-  const { installMeshOptimization } = require('../../eagler_id5_runtime.js');
-  const capable = { hardwareConcurrency: 8, deviceMemory: 8 };
-  for (const hardware of [{ hardwareConcurrency: 4, deviceMemory: 8 },
-    { hardwareConcurrency: 16, deviceMemory: 4 }, { hardwareConcurrency: 16 }]) {
+test('runtime only floors the mesh worker count on clearly capable devices', () => {
+  // The game's adaptive pool can learn a ceiling of one worker when a
+  // trial worker's boot coincides with a chunk-load burst, leaving meshing
+  // serial. Capable devices get an explicit floor instead; everything else
+  // keeps the adaptive default.
+  const runtime = require('../../eagler_id5_runtime.js');
+  assert.equal(typeof runtime.installMeshOptimization, 'function');
+
+  function installedCount(hardware) {
     const target = {};
-    assert.equal(installMeshOptimization(target, hardware), false);
-    target.eaglercraftXOpts = { meshWorkers: true, meshWorkerCount: -1 };
-    assert.equal(target.eaglercraftXOpts.meshWorkerCount, -1);
+    assert.equal(runtime.installMeshOptimization(target, hardware), true);
+    const options = { meshWorkers: true, meshWorkerCount: -1 };
+    target.eaglercraftXOpts = options;
+    return target.eaglercraftXOpts.meshWorkerCount;
   }
+  assert.equal(installedCount({ hardwareConcurrency: 8, deviceMemory: 8 }), 2);
+  assert.equal(installedCount({ hardwareConcurrency: 16, deviceMemory: 8 }), 3);
+  // Firefox/Safari have no deviceMemory hint; many-core devices still qualify.
+  assert.equal(installedCount({ hardwareConcurrency: 8 }), 2);
+
+  // Small or known-low-memory devices keep the adaptive pool.
+  assert.equal(runtime.installMeshOptimization({}, { hardwareConcurrency: 4, deviceMemory: 8 }), false);
+  assert.equal(runtime.installMeshOptimization({}, { hardwareConcurrency: 8, deviceMemory: 4 }), false);
+  assert.equal(runtime.installMeshOptimization({}, {}), false);
+
+  // An existing game options object is never intercepted.
+  const preset = { eaglercraftXOpts: { meshWorkerCount: -1 } };
+  assert.equal(runtime.installMeshOptimization(preset, { hardwareConcurrency: 16, deviceMemory: 8 }), false);
+
+  // The interceptor only converts the adaptive sentinel when mesh workers
+  // are enabled; other option shapes pass through unchanged.
   const target = {};
-  assert.equal(installMeshOptimization(target, capable), true);
-  target.eaglercraftXOpts = { meshWorkers: true, meshWorkerCount: -1 };
-  assert.equal(target.eaglercraftXOpts.meshWorkerCount, 2);
-  assert.equal(Object.getOwnPropertyDescriptor(target, 'eaglercraftXOpts').writable, true);
-  for (const options of [{ meshWorkers: false, meshWorkerCount: -1 },
-    { meshWorkers: true, meshWorkerCount: 4 }]) {
-    const other = {};
-    installMeshOptimization(other, capable);
-    other.eaglercraftXOpts = options;
-    assert.strictEqual(other.eaglercraftXOpts, options);
-    assert.notEqual(other.eaglercraftXOpts.meshWorkerCount, 2);
+  runtime.installMeshOptimization(target, { hardwareConcurrency: 8, deviceMemory: 8 });
+  target.eaglercraftXOpts = { meshWorkers: false, meshWorkerCount: -1 };
+  assert.equal(target.eaglercraftXOpts.meshWorkerCount, -1);
+});
+
+test('sleep-aware timeout discounts suspended time but still fires on active time', async () => {
+  const { sleepAwareTimeout } = require('../../eagler_id5_runtime.js');
+  assert.equal(typeof sleepAwareTimeout, 'function');
+
+  // Cancellation prevents the callback entirely.
+  let cancelledFired = false;
+  const cancel = sleepAwareTimeout(30, () => { cancelledFired = true; });
+  cancel();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(cancelledFired, false);
+
+  // Simulate a suspend: the wall clock jumps far ahead of the monotonic
+  // clock before the deadline, so the deadline must be rescheduled for
+  // the remaining *active* time instead of firing at once on wake.
+  const realPerformance = globalThis.performance;
+  const realDateNow = Date.now;
+  let fakeMono = 0;
+  let fakeWall = 1000000;
+  let fired = false;
+  try {
+    Object.defineProperty(globalThis, 'performance', { configurable: true, value: { now: () => fakeMono } });
+    Date.now = () => fakeWall;
+    const done = new Promise(resolve => {
+      sleepAwareTimeout(120, () => { fired = true; resolve(); });
+    });
+    // 30ms of active time passes, then the machine "sleeps" (wall jumps).
+    await new Promise(resolve => setTimeout(resolve, 40));
+    fakeMono = 30;
+    fakeWall += 60000;
+    // First real timer fire (~120ms) must see suspended time and reschedule.
+    await new Promise(resolve => setTimeout(resolve, 110));
+    assert.equal(fired, false, 'timeout fired despite the machine having been suspended');
+    // Remaining active time elapses: now it may fire.
+    fakeMono = 500;
+    fakeWall += 470;
+    await Promise.race([
+      done,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('sleep-aware timeout never fired')), 1000))
+    ]);
+    assert.equal(fired, true);
+  } finally {
+    Object.defineProperty(globalThis, 'performance', { configurable: true, get: () => realPerformance });
+    Date.now = realDateNow;
   }
-  const existing = { eaglercraftXOpts: { meshWorkerCount: 1 } };
-  assert.equal(installMeshOptimization(existing, capable), false);
-  assert.equal(existing.eaglercraftXOpts.meshWorkerCount, 1);
 });
 
 test('preference storage supports the Storage API and forwards writes', () => {
@@ -193,4 +248,120 @@ test('ID 5 preflight ignores forged replies and propagates host storage failure'
     window: child, document: { getElementById() { return {}; } } };
   vm.runInNewContext(script.replace('  initializeLoader();', '  globalThis.preflightEaglerStorage = preflightEaglerStorage;'), context);
   await assert.rejects(context.preflightEaglerStorage(), /storage unavailable/);
+});
+
+function loadWorkerRuntime() {
+  const path = require('node:path');
+  const timers = [];
+  const listeners = {};
+  const fakeSelf = {
+    addEventListener(type, cb) { listeners[type] = cb; },
+    removeEventListener() {},
+  };
+  const context = {
+    module: { exports: {} }, self: fakeSelf, performance,
+    setTimeout(fn, ms) { const t = { fn, ms }; timers.push(t); return timers.length; },
+    clearTimeout() {},
+  };
+  const root = path.join(__dirname, '..', '..');
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'eagler_id5_indexeddb_adapter.js'), 'utf8'), context);
+  // With module present the adapter UMD exports instead of setting a
+  // global; the runtime references the EaglerId5IndexedDB global.
+  context.EaglerId5IndexedDB = context.module.exports;
+  context.module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'eagler_id5_runtime.js'), 'utf8'), context);
+  context.module.exports.installWorker();
+  return {
+    fakeSelf, listeners,
+    fireTimers(ms) { for (const t of timers.splice(0)) if (t.ms === ms) t.fn(); },
+    init(ports) {
+      listeners.message({ data: { type: 'pm-id5-worker-init' }, ports, stopImmediatePropagation() {} });
+    },
+  };
+}
+
+async function waitForMessage(messages, type, label) {
+  for (let i = 0; i < 200; i++) {
+    const found = messages.find(m => m.type === type);
+    if (found) return found;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail(`timed out waiting for ${label || type}`);
+}
+
+function collect(port) {
+  const messages = [];
+  port.onmessage = e => messages.push(e.data);
+  if (typeof port.start === 'function') port.start();
+  return messages;
+}
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+test('worker buffers storage requests until the direct port is acknowledged', async () => {
+  const { fakeSelf, init } = loadWorkerRuntime();
+  const direct = new MessageChannel();
+  const relay = new MessageChannel();
+  const directIn = collect(direct.port2);
+  const relayIn = collect(relay.port2);
+  try {
+    init([direct.port1, relay.port1]);
+    await waitForMessage(directIn, 'pm-id5-port-hello');
+    await waitForMessage(relayIn, 'ready');
+    const openRequest = fakeSelf.indexedDB.open('worlds', 1);
+    await tick(); await tick();
+    // Nothing is sent before the host acknowledges the direct port.
+    assert.equal(directIn.some(m => m.type === 'request'), false);
+    assert.equal(relayIn.some(m => m.type === 'request'), false);
+    direct.port2.postMessage({ type: 'pm-id5-port-ready' });
+    const request = await waitForMessage(directIn, 'request');
+    assert.equal(request.op, 'open-schema');
+    assert.equal(relayIn.some(m => m.type === 'request'), false);
+    direct.port2.postMessage({ type: 'response', id: request.id, ok: true, result: { created: false } });
+    for (let i = 0; i < 200 && openRequest.readyState !== 'done'; i++) await tick();
+    assert.equal(openRequest.readyState, 'done');
+    assert.equal(typeof openRequest.result.transaction, 'function');
+  } finally {
+    direct.port1.close(); direct.port2.close(); relay.port1.close(); relay.port2.close();
+  }
+});
+
+test('worker falls back to the relay port when the direct port is never acknowledged', async () => {
+  const { fakeSelf, init, fireTimers } = loadWorkerRuntime();
+  const direct = new MessageChannel();
+  const relay = new MessageChannel();
+  const directIn = collect(direct.port2);
+  const relayIn = collect(relay.port2);
+  try {
+    init([direct.port1, relay.port1]);
+    await waitForMessage(directIn, 'pm-id5-port-hello');
+    const openRequest = fakeSelf.indexedDB.open('worlds', 1);
+    await tick(); await tick();
+    assert.equal(relayIn.some(m => m.type === 'request'), false);
+    fireTimers(2500);
+    const request = await waitForMessage(relayIn, 'request');
+    assert.equal(request.op, 'open-schema');
+    relay.port2.postMessage({ type: 'response', id: request.id, ok: true, result: { created: false } });
+    for (let i = 0; i < 200 && openRequest.readyState !== 'done'; i++) await tick();
+    assert.equal(openRequest.readyState, 'done');
+  } finally {
+    direct.port1.close(); direct.port2.close(); relay.port1.close(); relay.port2.close();
+  }
+});
+
+test('worker with a single legacy port uses it immediately', async () => {
+  const { fakeSelf, init } = loadWorkerRuntime();
+  const solo = new MessageChannel();
+  const soloIn = collect(solo.port2);
+  try {
+    init([solo.port1]);
+    await waitForMessage(soloIn, 'ready');
+    const openRequest = fakeSelf.indexedDB.open('worlds', 1);
+    const request = await waitForMessage(soloIn, 'request');
+    assert.equal(request.op, 'open-schema');
+    solo.port2.postMessage({ type: 'response', id: request.id, ok: true, result: { created: false } });
+    for (let i = 0; i < 200 && openRequest.readyState !== 'done'; i++) await tick();
+    assert.equal(openRequest.readyState, 'done');
+  } finally {
+    solo.port1.close(); solo.port2.close();
+  }
 });

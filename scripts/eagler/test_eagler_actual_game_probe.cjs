@@ -114,8 +114,11 @@ const loader = fs.readFileSync(root + '/loader.html', 'utf8');
   await page.mouse.click(500, 372);
   await page.waitForTimeout(25000);
   if (process.env.EAGLER_PROBE_MESH_PREWARM === '1') {
-    assert(logs.some(line => /prewarm: starting 2 mesh worker/.test(line)), 'Expected two prewarmed mesh workers');
-    console.log('Actual game prewarmed two mesh workers with simulated capable-device hints.');
+    // With simulated capable-device hints (8 cores / 8 GiB), the runtime
+    // floors the mesh pool at two workers instead of letting the adaptive
+    // trial learn a ceiling of one during chunk-load bursts.
+    assert(logs.some(line => /prewarm: starting 2 mesh worker/.test(line)), 'Two mesh workers were not prewarmed on the simulated capable device');
+    console.log('Actual game applied the capable-device mesh worker floor with simulated hints.');
     await browser.close();
     server.close();
     return;

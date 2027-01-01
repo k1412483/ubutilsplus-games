@@ -13,7 +13,7 @@ const root = require('node:path').resolve(__dirname, '..', '..');
   try {
     browser = await chromium.launch({ executablePath: process.env.EAGLER_CHROMIUM, headless: true, args: ['--no-sandbox'] });
     const page = await browser.newPage();
-    // Simulate a capable device to exercise the opt-in mesh worker setting.
+    // Simulate a capable device to prove the runtime floors the mesh worker count there.
     await page.addInitScript(() => {
       Object.defineProperty(navigator, 'hardwareConcurrency', { configurable: true, value: 8 });
       Object.defineProperty(navigator, 'deviceMemory', { configurable: true, value: 8 });
@@ -85,6 +85,6 @@ const root = require('node:path').resolve(__dirname, '..', '..');
     assert.equal(await start(), 'restored');
     // The repository's existing Cloudflare detection snippet probes its opaque parent.
     assert.deepEqual(failures.filter(message => !/Blocked a frame with origin.*accessing a cross-origin frame/.test(message)), []);
-    console.log('Extension fixture verified nested pointer lock, mesh options, and preference restore across remounts.');
+    console.log('Extension fixture verified nested pointer lock, capable-device mesh floor, and preference restore across remounts.');
   } finally { if (browser) await browser.close(); server.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

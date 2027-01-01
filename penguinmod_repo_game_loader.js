@@ -16,21 +16,58 @@
   const DATABASE = 'pm_repo_game_loader_eagler_storage_v1';
   const PROTOCOL = 'pm-eagler-storage-v1';
 
+  // A plain setTimeout fires immediately when a slept/throttled machine
+  // wakes, even though the awaited work has had almost no active time and
+  // may complete moments later. Measure the delay on the monotonic clock
+  // and discount any wall-clock time that advanced far faster than it
+  // (system suspend), so a sleep does not masquerade as a storage hang.
+  function sleepAwareTimeout(delay, callback) {
+    const wallStart = Date.now();
+    const monoStart = typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now() : wallStart;
+    let timer = null;
+    let cancelled = false;
+    function fire() {
+      if (cancelled) return;
+      const monoElapsed = (typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now() : Date.now()) - monoStart;
+      const suspended = (Date.now() - wallStart) - monoElapsed;
+      if (suspended > 1000 && monoElapsed < delay) {
+        timer = setTimeout(fire, delay - monoElapsed);
+        return;
+      }
+      callback();
+    }
+    timer = setTimeout(fire, delay);
+    return function cancel() {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }
+
   function createHostBridge({ hostWindow, indexedDB, IDBKeyRange, timeoutMs = 10000 }) {
     if (!hostWindow || !indexedDB || !IDBKeyRange) throw new Error('Persistent IndexedDB storage is unavailable.');
     let active = null;
     let dbPromise = null;
-    let queue = Promise.resolve();
+    // Direct MessagePorts from the integrated-server worker, registered
+    // by the loader frame. Serving storage over a port keeps the game
+    // frame's renderer thread out of the server's storage path; the
+    // window relay remains as the fallback for older loaders/workers.
+    const directPorts = new Set();
+    function closeDirectPorts() {
+      for (const port of directPorts) { try { port.close(); } catch (_) {} }
+      directPorts.clear();
+    }
 
     function openDB() {
       if (dbPromise) return dbPromise;
       dbPromise = new Promise((resolve, reject) => {
         let finished = false;
-        const timeout = setTimeout(() => finish(new Error('Persistent storage open timed out.')), timeoutMs);
+        const cancelTimeout = sleepAwareTimeout(timeoutMs, () => finish(new Error('Persistent storage open timed out.')));
         function finish(error, db) {
           if (finished) { if (db) db.close(); return; }
           finished = true;
-          clearTimeout(timeout);
+          cancelTimeout();
           if (error) reject(error); else resolve(db);
         }
         let request;
@@ -62,20 +99,20 @@
       return new Promise((resolve, reject) => {
         let tx;
         let result;
-        let timer;
+        let cancelTimer = null;
         let settled = false;
         function finish(error) {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          if (cancelTimer) cancelTimer();
           if (error) reject(error); else resolve(result);
         }
         try {
           tx = db.transaction(storeName, mode);
-          timer = setTimeout(() => {
+          cancelTimer = sleepAwareTimeout(timeoutMs, () => {
             try { tx.abort(); } catch (_) {}
             finish(new Error('Persistent storage transaction timed out.'));
-          }, timeoutMs);
+          });
           tx.oncomplete = () => finish(null);
           tx.onabort = () => finish(tx.error || new Error('Persistent storage transaction aborted.'));
           tx.onerror = () => {}; // Abort reports the transaction error after the request fails.
@@ -181,7 +218,34 @@
         const range = IDBKeyRange.bound([NAMESPACE, databaseName, lower],
           upper === null ? [NAMESPACE, databaseName, []] : [NAMESPACE, databaseName, upper],
           !!message.lowerOpen, upper === null ? true : !!message.upperOpen);
+        const directory = prefix === null ? null : prefix.replace(/\/+$/, '');
+        const inDirectory = path => directory === null || path === directory || path.startsWith(directory + '/');
         return transaction(db, 'files', op === 'delete-range' ? 'readwrite' : 'readonly', (store, set) => {
+          // Native count()/getAllKeys() scan inside the storage process in a
+          // single request. A JS cursor loop instead pays one IndexedDB
+          // task round trip per file, which dominates chunk-load directory
+          // scans once a world holds thousands of sparse chunk files.
+          if (op === 'count' && directory === null && typeof store.count === 'function') {
+            const request = store.count(range);
+            request.onsuccess = () => set(request.result);
+            return;
+          }
+          if (typeof store.getAllKeys === 'function') {
+            const request = store.getAllKeys(range);
+            request.onsuccess = () => {
+              const keys = request.result;
+              if (op === 'delete-range') {
+                let deleted = 0;
+                for (const key of keys) if (inDirectory(key[2])) { store.delete(key); deleted++; }
+                set(deleted);
+                return;
+              }
+              const matching = keys.filter(key => inDirectory(key[2]));
+              if (message.direction === 'prev') matching.reverse();
+              set(op === 'list' ? matching.map(key => key[2]) : matching.length);
+            };
+            return;
+          }
           const paths = [];
           let count = 0;
           const request = store.openCursor(range, message.direction === 'prev' ? 'prev' : 'next');
@@ -189,8 +253,7 @@
             const cursor = request.result;
             if (!cursor) { set(op === 'list' ? paths : count); return; }
             const path = cursor.value.path;
-            const directory = prefix === null ? null : prefix.replace(/\/+$/, '');
-            if (directory === null || path === directory || path.startsWith(directory + '/')) {
+            if (inDirectory(path)) {
               count++;
               if (op === 'list') paths.push(path);
               if (op === 'delete-range') cursor.delete();
@@ -202,11 +265,60 @@
       throw new Error('Unsupported persistent storage operation.');
     }
 
+    function servePort(port, session) {
+      let lastId = 0;
+      port.onmessage = event => {
+        const message = event.data;
+        if (!message || typeof message !== 'object') return;
+        if (message.type === 'pm-id5-port-hello') {
+          try { port.postMessage({ type: 'pm-id5-port-ready' }); } catch (_) {}
+          return;
+        }
+        if (message.type !== 'request' || !Number.isSafeInteger(message.id) || message.id <= lastId ||
+            !message.payload || typeof message.payload !== 'object' || Array.isArray(message.payload)) return;
+        lastId = message.id;
+        const reply = (ok, value) => {
+          if (active !== session) return;
+          const response = { type: 'response', id: message.id, ok };
+          if (ok) response.result = value;
+          else response.error = value && value.message ? value.message : String(value);
+          try {
+            port.postMessage(response, ok && value instanceof ArrayBuffer ? [value] : []);
+          } catch (error) {
+            try {
+              if (typeof session.onError === 'function') session.onError(error);
+              else console.error('Eaglercraft storage reply could not be delivered:', error);
+            } catch (callbackError) {
+              console.error('Eaglercraft storage error callback failed:', callbackError);
+            }
+          }
+        };
+        if (active !== session) {
+          reply(false, new Error('The launcher session has ended.'));
+          return;
+        }
+        execute({ ...message.payload, op: message.op }).then(result => reply(true, result), error => reply(false, error));
+      };
+      port.onmessageerror = () => closeDirectPort(port);
+      try { if (typeof port.start === 'function') port.start(); } catch (_) {}
+    }
+    function closeDirectPort(port) {
+      directPorts.delete(port);
+      try { port.close(); } catch (_) {}
+    }
+
     function onMessage(event) {
       const session = active;
       const message = event.data;
       if (!session || event.source !== session.source || !message || message.protocol !== PROTOCOL ||
           message.namespace !== NAMESPACE) return;
+      if (message.type === 'worker-port' && message.channel === session.channel &&
+          event.ports && event.ports[0]) {
+        const port = event.ports[0];
+        directPorts.add(port);
+        servePort(port, session);
+        return;
+      }
       if (message.type === 'ready') {
         try {
           session.source.postMessage({ protocol: PROTOCOL, type: 'connect', channel: session.channel,
@@ -229,7 +341,7 @@
           session.source.postMessage(response, '*', ok && value instanceof ArrayBuffer ? [value] : []);
         } catch (error) {
           // The client must time out when delivery fails. Surface the failure
-          // to the launcher too, without letting its callback poison the queue.
+          // to the launcher too, without letting its callback affect other requests.
           try {
             if (typeof session.onError === 'function') session.onError(error);
             else console.error('Eaglercraft storage reply could not be delivered:', error);
@@ -238,10 +350,21 @@
           }
         }
       };
-      queue = queue.then(() => {
-        if (active !== session) throw new Error('The launcher session has ended.');
-        return execute(message);
-      }).then(result => reply(true, result), error => reply(false, error));
+      // Execute immediately instead of serializing every operation behind
+      // one promise queue. A single slow scan or commit used to block all
+      // later chunk reads/writes (head-of-line blocking), and prevented
+      // IndexedDB from overlapping read-only transactions or group-
+      // committing writes. IndexedDB itself schedules overlapping scopes:
+      // read-write transactions run in creation order and reads created
+      // after a write wait for it, which is exactly the ordering the game
+      // gets from a direct IndexedDB filesystem. Messages are handled in
+      // arrival order, so transaction creation order is preserved here.
+      // Replies may complete out of order; every layer above keys them by id.
+      if (active !== session) {
+        reply(false, new Error('The launcher session has ended.'));
+        return;
+      }
+      execute(message).then(result => reply(true, result), error => reply(false, error));
     }
 
     hostWindow.addEventListener('message', onMessage);
@@ -249,10 +372,11 @@
       setActiveFrame(source, channel, onError) {
         if (!source || typeof source.postMessage !== 'function' || typeof channel !== 'string' || channel.length < 16)
           throw new Error('A launcher window and an unpredictable channel are required.');
+        closeDirectPorts();
         active = { source, channel, onError, lastId: 0 };
       },
-      clearActiveFrame() { active = null; },
-      dispose() { active = null; hostWindow.removeEventListener('message', onMessage); }
+      clearActiveFrame() { closeDirectPorts(); active = null; },
+      dispose() { closeDirectPorts(); active = null; hostWindow.removeEventListener('message', onMessage); }
     };
   }
   return { createHostBridge, NAMESPACE, DATABASE, PROTOCOL };

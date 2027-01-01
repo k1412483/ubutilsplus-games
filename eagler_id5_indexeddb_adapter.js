@@ -12,10 +12,15 @@
 
   function createAdapter({ rpc, onFatal = () => {} }) {
     if (typeof rpc !== 'function') throw new TypeError('A persistent storage RPC is required.');
-    const defer = fn => setTimeout(fn, 0);
     // Cursor callbacks need separate tasks, but a chain of timers is clamped
     // by browsers to several milliseconds per entry. MessageChannel keeps
     // callbacks asynchronous without that per-file delay when listing worlds.
+    // Transaction/open startup uses the same turn instead of setTimeout(0):
+    // nested timers can be clamped to >=4ms each (and throttled in hidden
+    // tabs), which taxed every single-file filesystem operation, while
+    // message turns are neither clamped nor timer-throttled. The fallback
+    // inside nextCursorTurn keeps a timer only where MessageChannel is absent.
+    const timerDefer = fn => setTimeout(fn, 0);
     let cursorChannel = null;
     let cursorChannelUnavailable = false;
     const cursorWaiters = [];
@@ -35,18 +40,48 @@
             if (channel.port2.unref) channel.port2.unref();
           } catch (_) { cursorChannelUnavailable = true; cursorChannel = null; }
         }
-        if (!cursorChannel) { defer(resolve); return; }
+        if (!cursorChannel) { timerDefer(resolve); return; }
         cursorWaiters.push(resolve);
         if (cursorChannel.port1.ref) cursorChannel.port1.ref();
         try { cursorChannel.port2.postMessage(0); }
         catch (_) {
           cursorWaiters.pop();
           if (!cursorWaiters.length && cursorChannel.port1.unref) cursorChannel.port1.unref();
-          defer(resolve);
+          timerDefer(resolve);
         }
       });
     }
+    // Fast path for starting work on a microtask instead of spending a
+    // full task turn first. Filesystem callers queue their requests
+    // synchronously right after creating a transaction (or attaching
+    // handlers after open()), so by the time a microtask runs the work
+    // list is complete and the RPC can be issued immediately -- saving one
+    // event-loop hop per operation, which matters when chunk loading
+    // performs thousands of single-file transactions. If nothing has been
+    // queued yet, fall back to a task turn so requests added from a later
+    // microtask still land inside the transaction, matching real
+    // IndexedDB lifetime rules.
+    function deferWhenReady(isReady, fn) {
+      // Two microtask hops: requests added synchronously, or from a
+      // continuation queued at creation time, are visible by the check.
+      Promise.resolve().then(() => Promise.resolve()).then(() => {
+        if (isReady()) fn();
+        else nextCursorTurn().then(fn);
+      });
+    }
     function report(error) { try { onFatal(error); } catch (_) {} }
+    // Transaction RPCs must reach the host in transaction-creation order.
+    // The host bridge executes immediately, so real IndexedDB can only
+    // serialize transactions it has seen, in the order it sees them. A
+    // readwrite transaction batches its operations and may not issue its
+    // batch until a later task turn (see deferWhenReady), while a readonly
+    // transaction created after it can fast-start on a microtask --
+    // without an issuance gate the read would overtake the pending write
+    // and observe stale data, and two overlapping writes could land in
+    // reverse order. Gate issuance (not completion) on every previously
+    // created transaction having issued: pipelining is preserved because
+    // the host's own transactions still serialize completion.
+    let issuanceChain = Promise.resolve();
     function key(value) {
       const result = Array.isArray(value) && value.length === 1 ? value[0] : value;
       if (typeof result !== 'string') throw new TypeError('Only string filesystem keys are supported.');
@@ -94,7 +129,10 @@
     class Transaction extends Events {
       constructor(databaseName, mode) {
         super(); this.databaseName = databaseName; this.mode = mode; this.jobs = []; this.started = false; this.error = null;
-        defer(() => this.run());
+        this.priorIssued = issuanceChain;
+        this.issued = new Promise(resolve => { this.resolveIssued = resolve; });
+        issuanceChain = this.issued;
+        deferWhenReady(() => this.jobs.length > 0, () => this.run());
       }
       objectStore(name) {
         if (name !== 'filesystem') throw new Error('Unknown filesystem object store.');
@@ -109,6 +147,7 @@
       async run() {
         this.started = true;
         try {
+          await this.priorIssued;
           if (this.mode === 'readwrite') {
             const operations = this.jobs.map(job => {
               if (job.kind === 'put') return { op: 'put', path: job.data.path, bytes: job.data.bytes };
@@ -116,24 +155,46 @@
               if (job.kind === 'delete-range') return { op: 'delete-range', ...job.data };
               throw new Error('Unsupported operation in a write transaction.');
             });
-            await rpc('batch', { databaseName: this.databaseName, operations });
+            const batch = rpc('batch', { databaseName: this.databaseName, operations });
+            this.resolveIssued();
+            await batch;
             for (const job of this.jobs) job.request.success(undefined);
           } else {
-            for (const job of this.jobs) {
+            // Issue every job's RPC up front so a multi-request transaction
+            // pays one relay round trip instead of one per request (a direct
+            // IndexedDB transaction pipelines its queued requests), then
+            // deliver successes in the original job order. Single-request
+            // transactions -- the game's norm -- behave exactly as before.
+            const started = this.jobs.map(job => {
+              let promise;
               if (job.kind === 'get') {
-                const bytes = await rpc('get', { databaseName: this.databaseName, path: job.data.path });
-                job.request.success(bytes == null ? undefined : { path: [job.data.path], data: bytes });
+                promise = rpc('get', { databaseName: this.databaseName, path: job.data.path });
               } else if (job.kind === 'count') {
-                const count = await rpc('count', { databaseName: this.databaseName, ...job.data });
-                job.request.success(count);
+                promise = rpc('count', { databaseName: this.databaseName, ...job.data });
               } else if (job.kind === 'cursor') {
-                const paths = await rpc('list', { databaseName: this.databaseName, ...job.data });
-                await this.iterate(job.request, paths, job.data.direction);
-              } else throw new Error('Unsupported operation in a read transaction.');
+                promise = rpc('list', { databaseName: this.databaseName, ...job.data });
+              } else {
+                throw new Error('Unsupported operation in a read transaction.');
+              }
+              promise.catch(() => {}); // Delivered in job order below; avoid unhandled-rejection noise meanwhile.
+              return promise;
+            });
+            this.resolveIssued();
+            for (let index = 0; index < this.jobs.length; index++) {
+              const job = this.jobs[index];
+              const value = await started[index];
+              if (job.kind === 'get') {
+                job.request.success(value == null ? undefined : { path: [job.data.path], data: value });
+              } else if (job.kind === 'count') {
+                job.request.success(value);
+              } else if (job.kind === 'cursor') {
+                await this.iterate(job.request, value, job.data.direction);
+              }
             }
           }
           this.emit('complete');
         } catch (error) {
+          this.resolveIssued();
           this.error = error;
           for (const job of this.jobs) {
             if (job.request.readyState !== 'done') {
@@ -145,6 +206,7 @@
       }
       async iterate(request, paths, direction) {
         let index = 0;
+        let sinceYield = 0;
         while (index < paths.length) {
           const current = paths[index];
           let next = null;
@@ -165,7 +227,14 @@
           request.success(cursor);
           if (next === null) return;
           index = next;
-          await nextCursorTurn();
+          // Deliver entries in batches between task turns instead of one
+          // turn per entry. Listing a chunk directory in a large world
+          // yields thousands of entries; a turn per entry dominated the
+          // listing time. The cursor contract already requires continue()
+          // to be called synchronously from the success handler, so
+          // batching only removes scheduling hops. Yielding periodically
+          // still keeps long listings from starving other tasks.
+          if (++sinceYield >= 256) { sinceYield = 0; await nextCursorTurn(); }
         }
         request.success(null);
       }
@@ -209,7 +278,7 @@
       open(name, version = 1) {
         if (typeof name !== 'string' || !name || version !== 1) throw new TypeError('Unsupported filesystem database.');
         const request = new Request();
-        defer(async () => {
+        deferWhenReady(() => true, async () => {
           try {
             const schema = await rpc('open-schema', { databaseName: name });
             if (!schema || typeof schema.created !== 'boolean') throw new Error('Invalid filesystem schema response.');
