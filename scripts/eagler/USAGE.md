@@ -27,6 +27,19 @@ What sandbox testing has ruled out:
 
 Also ruled out: pause/resume while a mined drop exists, drops falling across an entity-section boundary, window size (reporter: still happens in a small window), pausing as a remedy (does not reliably help), and teleport-staging masking the defect (natural no-teleport play is healthy server-side). The successful discriminator was the reporter's `?nomesh` A/B test in a real-browser environment, which the sandbox cannot replicate (software rendering, ~5 FPS vs the reporter's 20-40 FPS).
 
+## Server generation throughput patch (26.2-0.5)
+
+Newly encountered (and post-unload regenerated) chunks generated slowly because the integrated server's generation layer artificially capped dispatch at 2 tasks per layer invocation (an adaptive controller could raise it only to 4 when recent tasks were very cheap), and because chunk noise fills repeatedly yielded the TeaVM fiber, each switch costing a full event-queue round trip (baseline `?perfdebug` probe: one interval showed `noiseFill active794ms wall3179ms yield=2385ms`).
+
+Fix shipped here (7 bytes changed in the inline server WASM payload; `data-size` updated, no other payload touched):
+
+- Generation batch size: every write of the batch-size global is now 16 instead of 2/4 — the class-init value and all three adaptive-controller writes (raise/lower/default). The dispatcher therefore runs up to 16 generation tasks per layer invocation instead of 2. This applies to all chunk generation (new, unloaded-then-regenerated, any distance), not just spawn-area chunks.
+- `Thread.yield()` time slice: yield count threshold 30 → 63 calls and slice length 100ms → 500ms, so long noise fills switch fibers roughly 10× less often. The server is a dedicated worker thread, so this does not block rendering; worst-case packet-processing delay during a continuous generation burst grows toward the slice length, the same trade-off already inherent in multi-second generation tasks.
+
+Mesh workers remain OFF by default (see the dropped-item issue above); this patch is server-side only and does not re-enable them.
+
+Verification: `?perfdebug` logs now show `batch=16` (was 2). In the 2-core SwiftShader sandbox both builds are CPU-saturated (software rendering competes with the server worker), so sandbox throughput gains are modest (yield stalls reduced; the 2.4s yield-stall interval disappeared); the dispatch-cap win applies where CPU is idle, i.e. real GPU hardware. To revert, restore the original payload bytes (batch writes 2/4, yield thresholds 30 and 100ms).
+
 Notes for anyone investigating:
 
 - `?chunkunload=capped` (`window.__eaglerChunkUnloadHardCap`) is plumbed through the shell and worker boot payload, but nothing in the 26.2-0.5 client or server WASM reads it; it has no effect in this build.
