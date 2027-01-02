@@ -901,10 +901,11 @@ Z12aSGrXHoYwXux247w3UelvBftWMZo0Wlbr3iVBUh8E3CfkL+41ZHFc3Qbaqn8YqSFHaWIH21A2KQEL
 			webgl2SelfTest: false,
 			// Use data URLs instead of the blob-origin probe.
 			disableBlobURLs: true,
-			// ?singlethread disables all workers. Mesh workers are OFF by default (opt in with ?meshworkers=N): applying worker mesh results resets dropped-item entities to their spawn position, making mined drops cycle and become unpickable.
+			// Mesh workers ON by default (adaptive): parallel meshing shortens the initial chunk-streaming window, during which spawned drops can be lost server-side (see scripts/eagler/USAGE.md). ?nomesh disables mesh workers; ?singlethread disables all workers.
 			singleThreadMode: true,
 				serverWorker: window.location.search.indexOf("singlethread") < 0,
-				meshWorkers: window.location.search.indexOf("meshworkers") >= 0,
+				meshWorkers: window.location.search.indexOf("singlethread") < 0
+					&& window.location.search.indexOf("nomesh") < 0,
 				meshWorkerVerify: false,
 				perfDebug: window.__eaglerPerfEnabled,
 				chunkUnloadHardCap: window.__eaglerChunkUnloadHardCap,
